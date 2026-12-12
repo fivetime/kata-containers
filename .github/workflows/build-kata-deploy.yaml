@@ -40,7 +40,7 @@ env:
   IMAGE: ghcr.io/${{ github.repository_owner }}/kata-deploy
   # The guest agent release to put in the guest image, and the tag suffix
   # saying so: an image without the fork's agent was tagged "-netkit".
-  AGENT_RELEASE: guest-agent-prod-4.3.1-agent-0a64463
+  AGENT_RELEASE: guest-agent-prod-4.3.1-agent-6a77828
   FLAVOR: netkit-agent
 
 jobs:
