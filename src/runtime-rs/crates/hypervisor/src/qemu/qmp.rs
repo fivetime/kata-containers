@@ -33,6 +33,7 @@ use std::os::unix::net::UnixStream;
 // migration's sockets (QMP getfd).
 const MIGRATION_OUT_FD: &str = "nova-migration-out";
 const MIGRATION_IN_FD: &str = "nova-migration-in";
+const NBD_LISTENER_FD: &str = "nova-nbd-listener";
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -355,14 +356,18 @@ impl Qmp {
     /// mirror into an NBD export, as libvirt's. The destination exports
     /// the devices the source copies, on a unix socket of the sandbox the
     /// shim bridges to the migration's TCP side.
-    pub fn nbd_exports_start(&mut self, socket: &str, indexes: &[u64]) -> Result<()> {
+    /// `listener` is the shim's: QEMU makes no socket of its own (ADR-064).
+    pub fn nbd_exports_start(
+        &mut self,
+        listener: &std::os::unix::net::UnixListener,
+        indexes: &[u64],
+    ) -> Result<()> {
+        self.pass_fd(listener.as_raw_fd(), NBD_LISTENER_FD)?;
         self.qmp
             .execute(&qmp::nbd_server_start {
-                addr: qmp::SocketAddressLegacy::unix(qmp::UnixSocketAddressWrapper {
-                    data: qmp::UnixSocketAddress {
-                        path: socket.to_string(),
-                        abstract_: None,
-                        tight: None,
+                addr: qmp::SocketAddressLegacy::fd(qmp::FdSocketAddressWrapper {
+                    data: qmp::FdSocketAddress {
+                        str: NBD_LISTENER_FD.to_string(),
                     },
                 }),
                 // A migration's TLS ends at the shim (migration_tls).

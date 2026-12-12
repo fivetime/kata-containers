@@ -5,6 +5,7 @@
 
 use super::cmdline_generator::{boot_network_slot, get_network_device, QemuCmdLine};
 use super::qmp::Qmp;
+use crate::vmm_jail::{VmmJail, VmmUser};
 use crate::device::pci_path::PciPath;
 use crate::device::topology::PCIePort;
 use crate::qemu::cmdline_generator::VfioDeviceConfig;
@@ -78,6 +79,10 @@ pub struct QemuInner {
     // written: the VM is resumed only then.
     exports: Vec<u64>,
     nbd_socket: Option<String>,
+
+    /// The host user of the VMM (ADR-064), held as long as the shim may
+    /// have one running.
+    vmm_user: Option<VmmUser>,
     disk_synced: bool,
 }
 
@@ -230,6 +235,7 @@ impl QemuInner {
             copy: None,
             exports: Vec::new(),
             nbd_socket: None,
+            vmm_user: None,
             disk_synced: false,
         }
     }
@@ -593,10 +599,12 @@ impl QemuInner {
         }
         let socket = format!("{}/nbd.sock", crate::utils::get_sandbox_path(&self.id));
         let _ = std::fs::remove_file(&socket);
+        let listener = std::os::unix::net::UnixListener::bind(&socket)
+            .with_context(|| format!("migration_failed: listen at {socket}"))?;
         self.qmp
             .as_mut()
             .context("migration_unsupported: QMP is not connected")?
-            .nbd_exports_start(&socket, &indexes)?;
+            .nbd_exports_start(&listener, &indexes)?;
         self.exports = indexes;
         self.nbd_socket = Some(socket.clone());
         Ok(Some(socket))
@@ -697,6 +705,17 @@ impl QemuInner {
 
         check_bpf_enabled(self.config.security_info.seccomp_sandbox.as_deref());
 
+        // Nova Kata (ADR-064): QEMU has a user, a root directory and limits of
+        // its own. Upstream's rootless mode runs the shim itself as a user.
+        let jail = if is_rootless() {
+            None
+        } else {
+            let (user, jail) = self.prepare_jail()?;
+            self.vmm_user = Some(user);
+            Some(std::sync::Arc::new(jail))
+        };
+        let child_jail = jail.clone();
+
         // CAUTION: since 'cmdline' contains file descriptors that have to stay
         // open until spawn() is called to launch qemu later in this function,
         // 'cmdline' has to live at least until spawn() is called
@@ -715,7 +734,7 @@ impl QemuInner {
                             &share_fs_dev.config.sock_path,
                             &share_fs_dev.config.mount_tag,
                             share_fs_dev.config.queue_size,
-                        );
+                        )?;
                     }
                 }
                 DeviceType::Vsock(vsock_dev) => {
@@ -978,7 +997,7 @@ impl QemuInner {
 
         // Add a console to the devices of the cmdline
         let console_socket_path = Path::new(&jailer_root).join("console.sock");
-        cmdline.add_console(console_socket_path.to_str().unwrap());
+        cmdline.add_console(console_socket_path.to_str().unwrap())?;
 
         let qemu_args = cmdline.build().await?;
         info!(sl!(), "qemu args: {}", qemu_args.join(" "));
@@ -1011,7 +1030,7 @@ impl QemuInner {
         unsafe {
             let selinux_label = self.config.security_info.selinux_label.clone();
             let _pre_exec = command.pre_exec(move || {
-                let _ = enter_netns(&netns);
+                enter_netns(&netns).map_err(|err| io::Error::other(format!("{err:#}")))?;
                 if let Some(label) = selinux_label.as_ref() {
                     if let Err(e) = selinux::set_exec_label(label) {
                         error!(sl!(), "Failed to set SELinux label in child process: {}", e);
@@ -1032,12 +1051,27 @@ impl QemuInner {
                     set_process_credentials(user)
                         .map_err(|err| io::Error::other(format!("{err:#}")))?;
                 }
+                if let Some(jail) = &child_jail {
+                    jail.enter()?;
+                }
 
                 Ok(())
             });
         }
 
-        let mut qemu_process = command.stderr(Stdio::piped()).spawn()?;
+        if let Some(user) = &self.vmm_user {
+            user.inherit()?;
+        }
+        let spawned = command.stderr(Stdio::piped()).spawn();
+        if let Some(user) = &self.vmm_user {
+            user.inherited()?;
+        }
+        drop(command);
+        let mut qemu_process = match (spawned, jail.and_then(std::sync::Arc::into_inner)) {
+            (Ok(process), _) => process,
+            (Err(error), Some(jail)) => return Err(error).context(jail.failure()),
+            (Err(error), None) => return Err(error.into()),
+        };
         // QEMU inherited its startup descriptors during spawn. Drop the
         // privileged shim's copies immediately; QEMU owns the fdsets from here.
         drop(cmdline);
@@ -1251,6 +1285,45 @@ impl QemuInner {
             // Sleep until next tick, but never beyond deadline
             sleep(poll_interval.min(deadline - now)).await;
         }
+    }
+
+    /// What QEMU is on the host (ADR-064): all it opens by a path.
+    fn prepare_jail(&self) -> Result<(VmmUser, VmmJail)> {
+        let user = VmmUser::allocate(&self.id)?;
+        let root = Path::new(&crate::utils::get_sandbox_path(&self.id)).join("vmm");
+        let mut jail = VmmJail::new(&root, &user, &self.config.path)?;
+        // The firmware and option ROMs of Kata's QEMU, found from its binary.
+        if let Some(prefix) = Path::new(&self.config.path).parent().and_then(Path::parent) {
+            let data = prefix.join("share/kata-qemu");
+            if data.is_dir() {
+                jail.add_read_only(&data.to_string_lossy())?;
+            }
+        }
+        let boot = &self.config.boot_info;
+        let files = [&boot.kernel, &boot.image, &boot.initrd, &boot.firmware];
+        for file in files.iter().copied().chain(&self.config.machine_info.pflashes) {
+            if !file.is_empty() {
+                jail.add_read_only(file)?;
+            }
+        }
+        let mut pins_memory = false;
+        for device in &self.devices {
+            if let DeviceType::Vfio(vfio) = device {
+                for host in &vfio.devices {
+                    jail.add_vfio(&format!("{}:{}", host.domain, host.bus_slot_func))?;
+                    pins_memory = true;
+                }
+            }
+        }
+        if pins_memory {
+            // All of the guest's memory, and the image it maps.
+            jail.set_memlock(
+                memlock_limit_with_headroom(megs_to_bytes(self.config.memory_info.default_memory))
+                    .saturating_add(1 << 30),
+            );
+        }
+        info!(sl!(), "QEMU's host user is {}", user.id());
+        Ok((user, jail))
     }
 
     pub(crate) async fn stop_vm(&mut self) -> Result<()> {
@@ -2115,6 +2188,7 @@ impl Persist for QemuInner {
             copy: None,
             exports: Vec::new(),
             nbd_socket: None,
+            vmm_user: None,
             disk_synced: false,
         })
     }

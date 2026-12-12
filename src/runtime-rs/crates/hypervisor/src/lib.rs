@@ -38,6 +38,7 @@ pub mod remote;
 pub mod selinux;
 pub use kernel_param::Param;
 pub mod utils;
+pub mod vmm_jail;
 use std::collections::HashMap;
 
 #[cfg(all(

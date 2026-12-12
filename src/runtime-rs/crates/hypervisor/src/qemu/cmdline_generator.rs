@@ -23,9 +23,9 @@ use serde_json;
 use std::collections::HashMap;
 use std::fmt::{Display, Write};
 use std::fs::{read_to_string, File, OpenOptions};
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::str;
 use tokio;
@@ -717,6 +717,7 @@ struct MemoryBackendFile {
     size: u64,
     share: bool,
     readonly: bool,
+    private_copy: bool,
     prealloc: bool,
 }
 
@@ -728,6 +729,7 @@ impl MemoryBackendFile {
             size,
             share: false,
             readonly: false,
+            private_copy: false,
             prealloc: false,
         }
     }
@@ -739,6 +741,13 @@ impl MemoryBackendFile {
 
     fn set_readonly(&mut self, readonly: bool) -> &mut Self {
         self.readonly = readonly;
+        self
+    }
+
+    /// The file is opened for reading only and the memory is writable: what
+    /// is written to it stays in this process.
+    fn set_private_copy(&mut self, private_copy: bool) -> &mut Self {
+        self.private_copy = private_copy;
         self
     }
 
@@ -765,6 +774,9 @@ impl ToQemuParams for MemoryBackendFile {
             "readonly={}",
             if self.readonly { "on" } else { "off" }
         ));
+        if self.private_copy {
+            params.push("rom=off".to_owned());
+        }
 
         Ok(vec!["-object".to_owned(), params.join(",")])
     }
@@ -816,15 +828,24 @@ impl ToQemuParams for TcpSocketOpts {
 
 #[derive(Debug)]
 struct UnixSocketOpts {
-    // 'path' is a required parameter for a unix socket
-    path: String,
+    // The shim's listener, or its connection, which QEMU inherits: QEMU
+    // reaches no socket of the host by a path (ADR-064).
+    socket: OwnedFd,
+}
+
+impl UnixSocketOpts {
+    fn new(socket: impl Into<OwnedFd>) -> Result<Self> {
+        let socket = socket.into();
+        clear_cloexec(socket.as_raw_fd()).context("clearing O_CLOEXEC failed on a socket")?;
+        Ok(UnixSocketOpts { socket })
+    }
 }
 
 #[async_trait]
 impl ToQemuParams for UnixSocketOpts {
     async fn qemu_params(&self) -> Result<Vec<String>> {
         let mut params = Vec::new();
-        params.push(format!("path={}", self.path));
+        params.push(format!("fd={}", self.socket.as_raw_fd()));
         Ok(params)
     }
 }
@@ -3295,7 +3316,7 @@ impl<'a> QemuCmdLine<'a> {
         virtiofsd_socket_path: &str,
         mount_tag: &str,
         queue_size: u64,
-    ) {
+    ) -> Result<()> {
         // The sandbox's own device keeps its id; every other tag (Nova
         // shares, ADR-045, [A-Za-z0-9-]) gets its own chardev.
         let chardev_name = if mount_tag == "kataShared" {
@@ -3307,9 +3328,10 @@ impl<'a> QemuCmdLine<'a> {
 
         // virtiofsd socket device
         let mut virtiofsd_socket_chardev = ChardevSocket::new(chardev_name);
-        virtiofsd_socket_chardev.set_socket_opts(ProtocolOptions::Unix(UnixSocketOpts {
-            path: virtiofsd_socket_path.to_owned(),
-        }));
+        let connection = UnixStream::connect(virtiofsd_socket_path)
+            .with_context(|| format!("connect to virtiofsd at {virtiofsd_socket_path}"))?;
+        virtiofsd_socket_chardev
+            .set_socket_opts(ProtocolOptions::Unix(UnixSocketOpts::new(connection)?));
 
         self.devices.push(Box::new(virtiofsd_socket_chardev));
 
@@ -3331,6 +3353,7 @@ impl<'a> QemuCmdLine<'a> {
             false,
             self.config.memory_info.enable_mem_prealloc,
         );
+        Ok(())
     }
 
     pub fn add_vsock(&mut self, vhostfd: tokio::fs::File, guest_cid: u32) -> Result<()> {
@@ -3390,7 +3413,9 @@ impl<'a> QemuCmdLine<'a> {
         };
 
         let mut mem_file = MemoryBackendFile::new("TODO", path, filesize);
-        mem_file.set_readonly(is_readonly && !writable_backend);
+        // The VMM's user may read the image, never write it (ADR-064).
+        mem_file.set_readonly(is_readonly || writable_backend);
+        mem_file.set_private_copy(writable_backend);
         self.devices.push(Box::new(mem_file));
 
         let nvdimm = DeviceNvdimm::new("TODO", is_readonly);
@@ -3506,7 +3531,7 @@ impl<'a> QemuCmdLine<'a> {
         Ok(())
     }
 
-    pub fn add_console(&mut self, console_socket_path: &str) {
+    pub fn add_console(&mut self, console_socket_path: &str) -> Result<()> {
         let devno = get_devno_ccw(&mut self.ccw_subchannel, "serial0");
         let mut serial_dev = DeviceVirtioSerial::new("serial0", bus_type(), devno);
         if self.config.device_info.enable_iommu_platform && bus_type() == VirtioBusType::Ccw {
@@ -3519,9 +3544,12 @@ impl<'a> QemuCmdLine<'a> {
         self.devices.push(Box::new(console_device));
 
         let mut console_socket_chardev = ChardevSocket::new(chardev_name);
-        console_socket_chardev.set_socket_opts(ProtocolOptions::Unix(UnixSocketOpts {
-            path: console_socket_path.to_owned(),
-        }));
+        // What a killed VMM left.
+        let _ = std::fs::remove_file(console_socket_path);
+        let listener = UnixListener::bind(console_socket_path)
+            .with_context(|| format!("listen for the console at {console_socket_path}"))?;
+        console_socket_chardev
+            .set_socket_opts(ProtocolOptions::Unix(UnixSocketOpts::new(listener)?));
         console_socket_chardev.set_server(true);
         console_socket_chardev.set_wait(false);
         self.devices.push(Box::new(console_socket_chardev));
@@ -3529,6 +3557,7 @@ impl<'a> QemuCmdLine<'a> {
         self.kernel
             .params
             .append(&mut KernelParams::from_string("console=hvc0"));
+        Ok(())
     }
 
     pub fn add_virtio_balloon(&mut self) {
@@ -4165,9 +4194,24 @@ mod tests {
         let config = test_qemu_config(Some("virtio-fs"), false);
         let _ = std::fs::remove_file(QMP_SOCKET_FILE);
         let mut cmdline = QemuCmdLine::new("nova-shares", &config).unwrap();
-        cmdline.add_virtiofs_share("/run/kata/s/root/virtiofsd.sock", "kataShared", 1024);
-        cmdline.add_virtiofs_share("/run/kata/s/root/virtiofsd-share-0.sock", "share-a", 1024);
-        cmdline.add_virtiofs_share("/run/kata/s/root/virtiofsd-share-1.sock", "share-b", 1024);
+        // The daemons, whose sockets the shim connects to.
+        let directory = tempfile::tempdir().unwrap();
+        let mut daemons = Vec::new();
+        for (name, tag) in [
+            ("virtiofsd.sock", "kataShared"),
+            ("virtiofsd-share-0.sock", "share-a"),
+            ("virtiofsd-share-1.sock", "share-b"),
+        ] {
+            let path = directory.path().join(name);
+            daemons.push(UnixListener::bind(&path).unwrap());
+            cmdline
+                .add_virtiofs_share(path.to_str().unwrap(), tag, 1024)
+                .unwrap();
+        }
+        let absent = directory.path().join("absent.sock");
+        assert!(cmdline
+            .add_virtiofs_share(absent.to_str().unwrap(), "share-c", 1024)
+            .is_err());
         let params = cmdline.build().await.unwrap();
         drop(cmdline);
         let _ = std::fs::remove_file(QMP_SOCKET_FILE);
@@ -4178,11 +4222,10 @@ mod tests {
             .map(|args| &args[1])
             .collect();
         assert_eq!(chardevs.len(), 3, "{params:?}");
-        assert!(chardevs[0].contains("id=virtiofsd-chardev,path=/run/kata/s/root/virtiofsd.sock"));
-        assert!(chardevs[1]
-            .contains("id=virtiofsd-chardev-share-a,path=/run/kata/s/root/virtiofsd-share-0.sock"));
-        assert!(chardevs[2]
-            .contains("id=virtiofsd-chardev-share-b,path=/run/kata/s/root/virtiofsd-share-1.sock"));
+        assert!(chardevs[0].contains("id=virtiofsd-chardev,fd="));
+        assert!(chardevs[1].contains("id=virtiofsd-chardev-share-a,fd="));
+        assert!(chardevs[2].contains("id=virtiofsd-chardev-share-b,fd="));
+        assert!(chardevs.iter().all(|chardev| !chardev.contains("path=")));
         let devices: Vec<&String> = params
             .windows(2)
             .filter(|args| args[0] == "-device" && args[1].starts_with("vhost-user-fs-"))
