@@ -85,6 +85,11 @@ pub struct CloudHypervisorInner {
     pub(crate) transfer: Option<super::migration::Transfer>,
     pub(crate) bridge: Option<tokio::task::AbortHandle>,
     pub(crate) migration_tasks: Vec<JoinHandle<()>>,
+
+    /// Nova Kata (ADR-064): the host user of the VMM, held as long as the
+    /// shim may have one running, and the tree of the running VMM.
+    pub(crate) vmm_user: Option<crate::vmm_jail::VmmUser>,
+    pub(crate) vmm_tree: Option<crate::vmm_jail::VmmTree>,
 }
 
 const CH_DEFAULT_TIMEOUT_SECS: u32 = 10;
@@ -130,6 +135,8 @@ impl CloudHypervisorInner {
             transfer: None,
             bridge: None,
             migration_tasks: vec![],
+            vmm_user: None,
+            vmm_tree: None,
 
             exit_notify,
         }

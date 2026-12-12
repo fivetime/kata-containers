@@ -16,7 +16,7 @@ use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{self, Read};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -89,6 +89,11 @@ impl VmmUser {
         clear_cloexec(self.lock.as_raw_fd()).context("vmm_jail: pass the user's lock")
     }
 
+    /// A socket the shim made for the VMM to connect to.
+    pub fn give_socket(&self, path: &Path) -> Result<()> {
+        give_away(path, self.id)
+    }
+
     /// Called once the VMM is started: no other child of the shim gets it.
     pub fn inherited(&self) -> Result<()> {
         let fd = self.lock.as_raw_fd();
@@ -112,7 +117,8 @@ struct Bind {
     source: CString,
     target: CString,
     directory: bool,
-    executable: bool,
+    /// The mount's flags, besides nosuid and nodev.
+    flags: libc::c_ulong,
 }
 
 #[derive(Debug)]
@@ -134,6 +140,9 @@ pub struct VmmJail {
     nodes: Vec<Node>,
     shm_options: CString,
     memlock: Option<u64>,
+    /// Whether the shim adds and removes nodes while the VMM runs (`VmmTree`).
+    /// The VMM's user may write no directory of the tree either way.
+    open: bool,
     /// What failed between fork and exec: an exec's error is a number only.
     report: (std::io::PipeReader, std::io::PipeWriter),
 }
@@ -156,9 +165,10 @@ impl VmmJail {
             // No size: guest memory is bounded by the sandbox's cgroup.
             shm_options: CString::new(format!("mode=0700,uid={0},gid={0},size=0", user.id()))?,
             memlock: None,
+            open: false,
             report: std::io::pipe().context("vmm_jail: the report's pipe")?,
         };
-        jail.add_bind(program, true)?;
+        jail.add_bind(program, libc::MS_RDONLY)?;
         jail.add_directory(Path::new("dev/shm"))?;
         jail.add_device("/dev/null")?;
         jail.add_device("/dev/urandom")?;
@@ -168,7 +178,36 @@ impl VmmJail {
 
     /// A file or directory of the host the VMM reads at the same path.
     pub fn add_read_only(&mut self, path: &str) -> Result<()> {
-        self.add_bind(path, false)
+        self.add_bind(path, libc::MS_RDONLY | libc::MS_NOEXEC)
+    }
+
+    /// A socket of the host's the VMM connects to. It becomes the VMM user's:
+    /// to connect is to write.
+    pub fn add_socket(&mut self, path: &str) -> Result<()> {
+        give_away(path, self.user)?;
+        self.add_bind(path, libc::MS_NOEXEC)
+    }
+
+    /// A directory, new and empty, in which the VMM makes its own sockets.
+    /// What the shim finds there is not to be trusted: `VmmSocket`.
+    pub fn add_socket_directory(&mut self, path: &str) -> Result<()> {
+        match std::fs::remove_dir_all(path) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                return Err(error).with_context(|| format!("vmm_jail: empty {path}"));
+            }
+            _ => {}
+        }
+        DirBuilder::new()
+            .mode(0o700)
+            .create(path)
+            .with_context(|| format!("vmm_jail: create {path}"))?;
+        give_away(path, self.user)?;
+        self.add_bind(path, libc::MS_NOEXEC)
+    }
+
+    /// The shim adds disks to the tree of the running VMM.
+    pub fn keep_open(&mut self) {
+        self.open = true;
     }
 
     /// A device node whoever may open on the host.
@@ -242,7 +281,7 @@ impl VmmJail {
         Ok(relative)
     }
 
-    fn add_bind(&mut self, path: &str, executable: bool) -> Result<()> {
+    fn add_bind(&mut self, path: &str, flags: libc::c_ulong) -> Result<()> {
         let source = path_cstring(Path::new(path))?;
         // Also what lies in a directory that is there already.
         if self.binds.iter().any(|bind| {
@@ -255,21 +294,20 @@ impl VmmJail {
         }
         let metadata =
             std::fs::metadata(path).with_context(|| format!("vmm_jail: look at {path}"))?;
-        if !metadata.is_file() && !metadata.is_dir() {
-            bail!("vmm_jail: {path} is neither a file nor a directory");
+        if !metadata.is_file() && !metadata.is_dir() && !metadata.file_type().is_socket() {
+            bail!("vmm_jail: {path} is neither a file, a directory nor a socket");
         }
         let relative = self.add_parents(path)?;
         self.binds.push(Bind {
             source,
             target: path_cstring(&relative)?,
             directory: metadata.is_dir(),
-            executable,
+            flags,
         });
         Ok(())
     }
 
     fn add_node(&mut self, path: &str, owned: bool) -> Result<()> {
-        use std::os::unix::fs::FileTypeExt;
         let metadata = std::fs::metadata(path)
             .with_context(|| format!("vmm_jail: look at the device {path}"))?;
         if !metadata.file_type().is_char_device() {
@@ -372,19 +410,17 @@ impl VmmJail {
                     NO_DATA,
                 ),
             )?;
-            let noexec = if bind.executable { 0 } else { libc::MS_NOEXEC };
             check(
-                "make a path read-only",
+                "limit a path",
                 libc::mount(
                     NONE,
                     bind.target.as_ptr(),
                     NONE,
                     libc::MS_REMOUNT
                         | libc::MS_BIND
-                        | libc::MS_RDONLY
                         | libc::MS_NOSUID
                         | libc::MS_NODEV
-                        | noexec,
+                        | bind.flags,
                     NO_DATA,
                 ),
             )?;
@@ -425,6 +461,10 @@ impl VmmJail {
             libc::umount2(here, libc::MNT_DETACH),
         )?;
         check("enter the new root", libc::chdir(c_str!("/")))?;
+        if self.open {
+            libc::umask(0o077);
+            return Ok(());
+        }
         check(
             "make the root read-only",
             libc::mount(
@@ -489,6 +529,133 @@ impl VmmJail {
     }
 }
 
+/// The tree of a running VMM that was kept open, as the shim reaches it. The
+/// VMM's user can change nothing in it, so no path of it misleads the shim.
+///
+/// The tree is held, not found again by the VMM's pid: once the VMM ended, its
+/// pid may be a process with the host's root.
+#[derive(Debug)]
+pub struct VmmTree {
+    root: File,
+    user: u32,
+}
+
+impl VmmTree {
+    /// `pid` is a VMM that was started and not yet waited for.
+    pub fn new(pid: u32, user: &VmmUser) -> Result<Self> {
+        let path = format!("/proc/{pid}/root");
+        let root = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open(&path)
+            .with_context(|| format!("vmm_jail: open {path}"))?;
+        Ok(Self {
+            root,
+            user: user.id(),
+        })
+    }
+
+    fn path(&self, path: &str) -> Result<PathBuf> {
+        let relative = Path::new(path)
+            .strip_prefix("/")
+            .with_context(|| format!("vmm_jail: {path:?} is not absolute"))?;
+        if !relative
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+        {
+            bail!("vmm_jail: {path:?} is not a plain path");
+        }
+        Ok(Path::new(&format!("/proc/self/fd/{}", self.root.as_raw_fd())).join(relative))
+    }
+
+    /// The disk at `path` on the host, at the same path in the tree: a node
+    /// of the VMM's own, and none of the other disks beside it.
+    pub fn add_disk(&self, path: &str) -> Result<()> {
+        let metadata =
+            std::fs::metadata(path).with_context(|| format!("vmm_jail: look at {path}"))?;
+        if !metadata.file_type().is_block_device() {
+            bail!("vmm_jail: {path} is not a block device");
+        }
+        let node = self.path(path)?;
+        if let Some(parent) = node.parent() {
+            DirBuilder::new()
+                .recursive(true)
+                .mode(0o755)
+                .create(parent)
+                .with_context(|| format!("vmm_jail: make the directory of {path}"))?;
+        }
+        self.remove_disk(path)?;
+        let name = path_cstring(&node)?;
+        let made = unsafe { libc::mknod(name.as_ptr(), libc::S_IFBLK | 0o600, metadata.rdev()) };
+        if made != 0 {
+            return Err(io::Error::last_os_error())
+                .with_context(|| format!("vmm_jail: make the node of {path}"));
+        }
+        give_away(&node, self.user)
+    }
+
+    /// Called before the disk is unmapped: its number may be another
+    /// server's disk next.
+    pub fn remove_disk(&self, path: &str) -> Result<()> {
+        match std::fs::remove_file(self.path(path)?) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                Err(error).with_context(|| format!("vmm_jail: remove the node of {path}"))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// A socket the VMM made. Its directory is the VMM's, which may have put
+/// anything at the name: a link to a socket of the host's is not followed.
+pub struct VmmSocket(File);
+
+impl VmmSocket {
+    pub fn open(path: &Path) -> io::Result<Self> {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)?;
+        if !file.metadata()?.file_type().is_socket() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("vmm_jail: {path:?} is not a socket"),
+            ));
+        }
+        Ok(Self(file))
+    }
+
+    /// The path to connect to, while this value lives.
+    pub fn path(&self) -> PathBuf {
+        PathBuf::from(format!("/proc/self/fd/{}", self.0.as_raw_fd()))
+    }
+}
+
+/// `user` opens the tap `name` of the network namespace this thread is in.
+pub fn give_tap(name: &str, user: &VmmUser) -> Result<()> {
+    // _IOW('T', 204, int)
+    const TUNSETOWNER: libc::c_ulong = 0x4004_54cc;
+    for tap in crate::utils::open_named_tuntap(name, 1)? {
+        let id = user.id() as libc::c_ulong;
+        if unsafe { libc::ioctl(tap.as_raw_fd(), TUNSETOWNER as _, id) } != 0 {
+            return Err(io::Error::last_os_error())
+                .with_context(|| format!("vmm_jail: give the tap {name} away"));
+        }
+    }
+    Ok(())
+}
+
+/// Changes the owner of the file itself, never of what a link names.
+fn give_away(path: impl AsRef<Path>, user: u32) -> Result<()> {
+    let path = path.as_ref();
+    let name = path_cstring(path)?;
+    if unsafe { libc::lchown(name.as_ptr(), user, user) } != 0 {
+        return Err(io::Error::last_os_error())
+            .with_context(|| format!("vmm_jail: give {path:?} away"));
+    }
+    Ok(())
+}
+
 fn path_cstring(path: &Path) -> Result<CString> {
     CString::new(path.as_os_str().as_bytes())
         .with_context(|| format!("vmm_jail: {path:?} is not a path"))
@@ -549,7 +716,7 @@ mod tests {
         let mut jail = VmmJail::new(&directory.join("vmm"), user, "/usr").unwrap();
         for libraries in ["/lib", "/lib64"] {
             if Path::new(libraries).exists() {
-                jail.add_bind(libraries, true).unwrap();
+                jail.add_bind(libraries, libc::MS_RDONLY).unwrap();
             }
         }
         jail
@@ -663,6 +830,73 @@ mod tests {
                 .count(),
             0
         );
+    }
+
+    #[test]
+    #[serial]
+    fn a_running_vmm_gets_one_disk_and_loses_it() {
+        if !can_jail() {
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let disk = directory.path().join("disks/volume-a");
+        std::fs::create_dir(directory.path().join("disks")).unwrap();
+        let name = path_cstring(&disk).unwrap();
+        let device = libc::makedev(7, 250);
+        unsafe { libc::mknod(name.as_ptr(), libc::S_IFBLK | 0o600, device) };
+        let sockets = directory.path().join("run");
+        let user = VmmUser::allocate_in(directory.path(), "nova-a", 8).unwrap();
+        let mut jail = jail(directory.path(), &user);
+        jail.keep_open();
+        jail.add_socket_directory(sockets.to_str().unwrap())
+            .unwrap();
+        let script = format!(
+            "while read x; do
+             [ -b {disk} ] && [ -O {disk} ] && echo disk || echo none
+             (true >/x) 2>/dev/null && echo written || echo kept
+             (rm -f {disk}) 2>/dev/null; [ -e {disk} ] && echo stays || echo gone
+             (true >{sockets}/s) 2>/dev/null && echo sockets || echo refused
+             done",
+            disk = disk.display(),
+            sockets = sockets.display(),
+        );
+        let mut command = Command::new("/usr/bin/sh");
+        command.args(["-c", &script]);
+        command.stdin(Stdio::piped()).stdout(Stdio::piped());
+        unsafe { command.pre_exec(move || jail.enter()) };
+        let mut vmm = command.spawn().unwrap();
+        let mut orders = vmm.stdin.take().unwrap();
+        let mut lines = BufReader::new(vmm.stdout.take().unwrap()).lines();
+        let mut ask = || {
+            orders.write_all(b"\n").unwrap();
+            [(); 4].map(|()| lines.next().unwrap().unwrap())
+        };
+        let tree = VmmTree::new(vmm.id(), &user).unwrap();
+        let path = disk.to_str().unwrap();
+        assert_eq!(ask(), ["none", "kept", "gone", "sockets"]);
+        tree.add_disk(path).unwrap();
+        // Twice is once: an attach that is tried again.
+        tree.add_disk(path).unwrap();
+        assert_eq!(ask(), ["disk", "kept", "stays", "sockets"]);
+        tree.remove_disk(path).unwrap();
+        tree.remove_disk(path).unwrap();
+        assert_eq!(ask(), ["none", "kept", "gone", "sockets"]);
+        assert!(disk.exists());
+        assert!(tree.add_disk("/dev/../dev/null").is_err());
+        assert!(tree.add_disk("/dev/null").is_err());
+
+        // The VMM's directory is not to be trusted.
+        std::os::unix::fs::symlink("/run/systemd/notify", sockets.join("link")).unwrap();
+        assert!(VmmSocket::open(&sockets.join("link")).is_err());
+        assert!(VmmSocket::open(&sockets.join("s")).is_err());
+        let listener = std::os::unix::net::UnixListener::bind(sockets.join("vm.sock")).unwrap();
+        let socket = VmmSocket::open(&sockets.join("vm.sock")).unwrap();
+        std::os::unix::net::UnixStream::connect(socket.path()).unwrap();
+        listener.accept().unwrap();
+        vmm.kill().unwrap();
+        vmm.wait().unwrap();
+        tree.remove_disk(path).unwrap();
+        assert!(disk.exists());
     }
 
     #[test]

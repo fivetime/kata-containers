@@ -6,7 +6,9 @@
 use super::inner::CloudHypervisorInner;
 use crate::ch::utils::get_api_socket_path;
 use crate::ch::utils::get_rootless_symlink_sandbox_path;
+use crate::ch::utils::get_vmm_socket_dir;
 use crate::ch::utils::get_vsock_path;
+use crate::device::DeviceType;
 use crate::kernel_param::KernelParams;
 use crate::selinux;
 use crate::utils::create_dir_all_with_inherit_owner;
@@ -16,6 +18,7 @@ use crate::utils::vm_cleanup;
 use crate::utils::{bytes_to_megs, get_jailer_root, get_sandbox_path, megs_to_bytes};
 use crate::MemoryConfig;
 use crate::{VM_ROOTFS_DRIVER_BLK, VM_ROOTFS_DRIVER_PMEM};
+use crate::vmm_jail::{give_tap, VmmJail, VmmTree, VmmUser};
 use crate::{VcpuThreadIds, VmmState};
 use anyhow::{anyhow, Context, Result};
 use ch_config::ch_api::cloud_hypervisor_vm_netdev_add;
@@ -31,6 +34,7 @@ use ch_config::{
 use ch_config::{guest_protection_is_tdx, NamedHypervisorConfig, State, VmConfig};
 use core::future::poll_fn;
 use futures::future::join_all;
+use kata_sys_util::netns::NetnsGuard;
 use kata_sys_util::protection::{available_guest_protection, GuestProtection};
 use kata_types::capabilities::{Capabilities, CapabilityBits};
 use kata_types::config::default::DEFAULT_CH_ROOTFS_TYPE;
@@ -43,7 +47,8 @@ use std::collections::HashMap;
 use std::convert::TryFrom;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixStream;
+use std::os::fd::AsRawFd;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, RwLock};
@@ -486,6 +491,21 @@ impl CloudHypervisorInner {
 
         let path = Path::new(&binary_path).canonicalize()?;
 
+        // Nova Kata (ADR-064): the VMM has a user, a root directory and
+        // limits of its own. Upstream's rootless mode runs the shim itself as
+        // a user.
+        let jail = if is_rootless() {
+            None
+        } else {
+            let (user, jail) = self.prepare_jail(&path)?;
+            self.vmm_user = Some(user);
+            for device in &self.pending_devices {
+                self.give_tap_of(device)?;
+            }
+            Some(Arc::new(jail))
+        };
+        let child_jail = jail.clone();
+
         let mut cmd = Command::new(path);
 
         cmd.current_dir("/");
@@ -496,7 +516,18 @@ impl CloudHypervisorInner {
 
         cmd.env("RUST_BACKTRACE", "full");
 
-        cmd.args(["--api-socket", &api_socket_path]);
+        // The shim listens, the VMM inherits: the socket the shim takes its
+        // orders through is in no directory of the VMM's. The path only says
+        // whose VMM this is (the VMM takes the descriptor).
+        let api_listener =
+            UnixListener::bind(&api_socket_path).context("listen for the VMM's API")?;
+        crate::utils::clear_cloexec(api_listener.as_raw_fd())
+            .context("pass the API's listener to the VMM")?;
+        cmd.arg("--api-socket").arg(format!(
+            "fd={},path={}",
+            api_listener.as_raw_fd(),
+            api_socket_path
+        ));
 
         if let Some(extra_args) = &self.extra_args {
             cmd.args(extra_args);
@@ -537,7 +568,7 @@ impl CloudHypervisorInner {
             let _pre = cmd.pre_exec(move || {
                 if let Some(netns_path) = &netns {
                     let netns_fd = std::fs::File::open(netns_path);
-                    let _ = setns(&netns_fd?, CloneFlags::CLONE_NEWNET).context("set netns failed");
+                    setns(&netns_fd?, CloneFlags::CLONE_NEWNET)?;
                 }
                 if let Some(label) = selinux_label.as_ref() {
                     if let Err(e) = selinux::set_exec_label(label) {
@@ -555,6 +586,9 @@ impl CloudHypervisorInner {
                     set_process_credentials(user)
                         .map_err(|err| std::io::Error::other(format!("{err:#}")))?;
                 }
+                if let Some(jail) = &child_jail {
+                    jail.enter()?;
+                }
 
                 Ok(())
             });
@@ -562,10 +596,26 @@ impl CloudHypervisorInner {
 
         debug!(sl!(), "launching {} as: {:?}", CH_NAME, cmd);
 
-        let child = cmd.spawn().context(format!("{CH_NAME} spawn failed"))?;
+        if let Some(user) = &self.vmm_user {
+            user.inherit()?;
+        }
+        let spawned = cmd.spawn();
+        if let Some(user) = &self.vmm_user {
+            user.inherited()?;
+        }
+        drop(cmd);
+        drop(api_listener);
+        let child = match (spawned, jail.and_then(Arc::into_inner)) {
+            (Ok(child), _) => child,
+            (Err(error), Some(jail)) => return Err(error).context(jail.failure()),
+            (Err(error), None) => return Err(error).context(format!("{CH_NAME} spawn failed")),
+        };
 
         // Save process PID
         self.pid = child.id();
+        if let (Some(pid), Some(user)) = (self.pid, &self.vmm_user) {
+            self.vmm_tree = Some(VmmTree::new(pid, user)?);
+        }
 
         let shutdown = self
             .shutdown_rx
@@ -587,6 +637,72 @@ impl CloudHypervisorInner {
         self.tasks = Some(tasks);
 
         Ok(())
+    }
+
+    /// What the VMM is on the host (ADR-064): all it opens by a path, but
+    /// for the disks, which `admit` adds.
+    fn prepare_jail(&self, program: &Path) -> Result<(VmmUser, VmmJail)> {
+        let user = VmmUser::allocate(&self.id)?;
+        let root = Path::new(&get_sandbox_path(&self.id)).join("vmm");
+        let mut jail = VmmJail::new(&root, &user, &program.to_string_lossy())?;
+        jail.keep_open();
+        jail.add_device("/dev/net/tun")?;
+        jail.add_socket_directory(&get_vmm_socket_dir(&self.id))?;
+        let boot = &self.config.boot_info;
+        for file in [&boot.kernel, &boot.image, &boot.initrd, &boot.firmware].iter() {
+            if !file.is_empty() {
+                jail.add_read_only(file)?;
+            }
+        }
+        let mut pins_memory = false;
+        for device in &self.pending_devices {
+            match device {
+                DeviceType::ShareFs(share) => {
+                    let socket = Path::new(&self.vm_path).join(&share.config.sock_path);
+                    jail.add_socket(&socket.to_string_lossy())?;
+                }
+                DeviceType::Vfio(vfio) => {
+                    for host in &vfio.devices {
+                        jail.add_vfio(&format!("{}:{}", host.domain, host.bus_slot_func))?;
+                        pins_memory = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if pins_memory {
+            // All of the guest's memory and a tenth, and the image it maps.
+            let guest = megs_to_bytes(self.config.memory_info.default_memory);
+            jail.set_memlock(guest.saturating_add(guest / 10).saturating_add(1 << 30));
+        }
+        info!(sl!(), "Cloud Hypervisor's host user is {}", user.id());
+        Ok((user, jail))
+    }
+
+    fn give_tap_of(&self, device: &DeviceType) -> Result<()> {
+        let (Some(user), DeviceType::Network(network)) = (&self.vmm_user, device) else {
+            return Ok(());
+        };
+        let netns = self.netns.clone().unwrap_or_default();
+        let _guard = NetnsGuard::new(&netns).context("enter the sandbox's network namespace")?;
+        give_tap(&network.config.host_dev_name, user)
+    }
+
+    /// The running VMM is let at a device it opens by its name.
+    pub(crate) async fn admit(&self, device: &DeviceType) -> Result<()> {
+        let Some(tree) = &self.vmm_tree else {
+            return Ok(());
+        };
+        match device {
+            DeviceType::BlockModern(block) => {
+                let path = block.lock().await.config.path_on_host.clone();
+                if !self.is_vm_boot_file(&path) {
+                    tree.add_disk(&path)?;
+                }
+                Ok(())
+            }
+            _ => self.give_tap_of(device),
+        }
     }
 
     async fn cloud_hypervisor_shutdown(&mut self) -> Result<()> {
@@ -792,6 +908,12 @@ impl CloudHypervisorInner {
         self.start_hypervisor(self.timeout_secs).await?;
 
         self.state = VmmState::VmmServerReady;
+
+        for device in &self.pending_devices {
+            if let DeviceType::BlockModern(_) = device {
+                self.admit(device).await?;
+            }
+        }
 
         if self.incoming.is_some() {
             // Nova Kata (ADR-052): the VMM receives its VM, configuration

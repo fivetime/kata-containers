@@ -78,8 +78,28 @@ impl Sock for HybridVsock {
     }
 }
 
+/// Nova Kata (ADR-064): the socket is in a directory its VMM may write, where
+/// a VMM that was taken over can put anything at the name. The socket itself
+/// is connected to, never one a link names.
+async fn connect_socket(path: &str) -> std::io::Result<UnixStream> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+    let flags = nix::fcntl::OFlag::O_PATH | nix::fcntl::OFlag::O_NOFOLLOW;
+    let socket = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags.bits())
+        .open(path)?;
+    if !socket.metadata()?.file_type().is_socket() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{path} is not a socket"),
+        ));
+    }
+    UnixStream::connect(format!("/proc/self/fd/{}", socket.as_raw_fd())).await
+}
+
 async fn connect_helper(uds: &str, port: u32) -> Result<UnixStream> {
-    let mut stream = UnixStream::connect(&uds).await.context("connect")?;
+    let mut stream = connect_socket(uds).await.context("connect")?;
     match tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake(&mut stream, port)).await {
         Ok(result) => result?,
         Err(_) => {
@@ -120,6 +140,21 @@ async fn handshake(stream: &mut UnixStream, port: u32) -> Result<()> {
 mod tests {
     use super::*;
     use tokio::net::UnixListener;
+
+    #[tokio::test]
+    async fn a_link_to_another_socket_is_not_followed() {
+        let dir = std::env::temp_dir().join(format!("hvsock-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _listener = UnixListener::bind(dir.join("host.sock")).unwrap();
+        let link = dir.join("vm.sock");
+        std::os::unix::fs::symlink(dir.join("host.sock"), &link).unwrap();
+        connect_socket(dir.join("host.sock").to_str().unwrap())
+            .await
+            .unwrap();
+        connect_socket(link.to_str().unwrap()).await.unwrap_err();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[tokio::test]
     async fn a_connect_the_guest_never_answers_is_given_up() {

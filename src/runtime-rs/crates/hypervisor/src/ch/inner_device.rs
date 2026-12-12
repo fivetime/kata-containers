@@ -52,6 +52,9 @@ fn network_device_key(host_dev_name: &str) -> String {
 
 impl CloudHypervisorInner {
     pub(crate) async fn add_device(&mut self, device: DeviceType) -> Result<DeviceType> {
+        // Nova Kata (ADR-064). Before the VMM runs its launch does this.
+        self.admit(&device).await?;
+
         if self.state != VmmState::VmRunning {
             // If the VM is not running, add the device to the pending list to
             // be handled later.
@@ -128,8 +131,15 @@ impl CloudHypervisorInner {
         match device {
             DeviceType::Vfio(vfiodev) => self.inner_remove_device(vfiodev.device_id.as_str()).await,
             DeviceType::BlockModern(blockdev) => {
-                let device_id = blockdev.lock().await.device_id.clone();
-                self.inner_remove_device(device_id.as_str()).await
+                let (device_id, path) = {
+                    let device = blockdev.lock().await;
+                    (device.device_id.clone(), device.config.path_on_host.clone())
+                };
+                self.inner_remove_device(device_id.as_str()).await?;
+                match &self.vmm_tree {
+                    Some(tree) => tree.remove_disk(&path),
+                    None => Ok(()),
+                }
             }
             _ => Ok(()),
         }
@@ -295,7 +305,7 @@ impl CloudHypervisorInner {
         Ok(disk_config)
     }
 
-    fn is_vm_boot_file(&self, path: &str) -> bool {
+    pub(crate) fn is_vm_boot_file(&self, path: &str) -> bool {
         let boot_info = &self.config.boot_info;
 
         (!boot_info.image.is_empty() && path == boot_info.image)
@@ -314,7 +324,18 @@ impl CloudHypervisorInner {
 
         let disk_config = self.make_disk_config(&config)?;
 
-        let response = cloud_hypervisor_vm_blockdev_add(&self.api_socket, disk_config).await?;
+        let response = match cloud_hypervisor_vm_blockdev_add(&self.api_socket, disk_config).await {
+            Ok(response) => response,
+            Err(error) => {
+                // The VMM has not this disk.
+                if let Some(tree) = &self.vmm_tree {
+                    if let Err(error) = tree.remove_disk(&config.path_on_host) {
+                        error!(sl!(), "after a failed attach: {:?}", error);
+                    }
+                }
+                return Err(error);
+            }
+        };
 
         if let Some(detail) = response {
             debug!(sl!(), "blockdev add response: {:?}", detail);

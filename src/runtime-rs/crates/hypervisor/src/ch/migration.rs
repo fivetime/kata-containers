@@ -30,9 +30,9 @@ use tokio::net::{TcpStream, UnixListener, UnixStream};
 use tokio::task::JoinHandle;
 
 use super::inner::CloudHypervisorInner;
-use super::utils::get_api_socket_path;
+use super::utils::{get_api_socket_path, get_vmm_socket_dir};
 use crate::migration::{tcp_address, MigrateIn, MigrationParams, MigrationProgress, NetworkPin};
-use crate::utils::get_sandbox_path;
+use crate::vmm_jail::{VmmSocket, VmmUser};
 use crate::VmmState;
 
 /// The protocol's frames (cloud-hypervisor vm-migration/src/protocol.rs):
@@ -49,7 +49,7 @@ const ACCEPT_TIMEOUT: Duration = Duration::from_secs(600);
 const VMM_LISTEN_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) fn socket_path(id: &str, name: &str) -> PathBuf {
-    PathBuf::from(get_sandbox_path(id)).join(name)
+    PathBuf::from(get_vmm_socket_dir(id)).join(name)
 }
 
 #[derive(Debug, Default)]
@@ -215,6 +215,7 @@ pub(crate) async fn send(
     transfer: Transfer,
     max_bandwidth: u64,
     tls: bool,
+    user: Option<&VmmUser>,
 ) -> Result<(JoinHandle<()>, JoinHandle<()>)> {
     let address = tcp_address(uri)?;
     let std_tcp = std::net::TcpStream::connect_timeout(&address, CONNECT_TIMEOUT)
@@ -245,6 +246,9 @@ pub(crate) async fn send(
     let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path)
         .with_context(|| format!("migration_failed: listen on {}", path.display()))?;
+    if let Some(user) = user {
+        user.give_socket(&path)?;
+    }
     let bridge_transfer = transfer.clone();
     let bridge_task = tokio::spawn(async move {
         match listener.accept().await {
@@ -413,7 +417,7 @@ pub(crate) async fn receive(
         // The VMM binds the socket inside its API call.
         let deadline = tokio::time::Instant::now() + VMM_LISTEN_TIMEOUT;
         let unix = loop {
-            match UnixStream::connect(&path).await {
+            match connect_to_vmm(&path).await {
                 Ok(unix) => break unix,
                 Err(error) if tokio::time::Instant::now() < deadline => {
                     debug!(sl!(), "the VMM does not listen yet: {}", error);
@@ -432,6 +436,11 @@ pub(crate) async fn receive(
         bridge(tcp, unix, bridge_transfer, false, 0).await;
     });
     Ok((accept_task, api_task))
+}
+
+async fn connect_to_vmm(path: &std::path::Path) -> std::io::Result<UnixStream> {
+    let socket = VmmSocket::open(path)?;
+    UnixStream::connect(socket.path()).await
 }
 
 /// A migration's connection, TLS or not.
@@ -495,6 +504,7 @@ impl CloudHypervisorInner {
             transfer.clone(),
             params.max_bandwidth,
             params.tls,
+            self.vmm_user.as_ref(),
         )
         .await?;
         self.bridge = Some(bridge.abort_handle());
