@@ -36,7 +36,7 @@ use crate::process::ProcessOperations;
 use crate::seccomp;
 use crate::selinux;
 use crate::specconv::CreateOpts;
-use crate::{mount, validator};
+use crate::{console, mount, validator};
 
 use protocols::agent::StatsContainerResponse;
 
@@ -84,6 +84,7 @@ const FIFO_FD: &str = "FIFO_FD";
 const HOME_ENV_KEY: &str = "HOME";
 const PIDNS_FD: &str = "PIDNS_FD";
 const PIDNS_ENABLED: &str = "PIDNS_ENABLED";
+const PTY_FD: &str = "PTY_FD";
 
 #[derive(Debug)]
 pub struct ContainerStatus {
@@ -650,6 +651,16 @@ fn do_init_child(cwfd: RawFd) -> Result<()> {
         unistd::chdir("/")?;
     }
 
+    // Before /dev or the root filesystem turns read-only.
+    if let Ok(fd) = std::env::var(PTY_FD) {
+        let channel = unsafe {
+            OwnedFd::from_raw_fd(fd.parse::<i32>().context("get the socket for the pty")?)
+        };
+        if let Err(e) = console::enter_container_pty(channel, init) {
+            log_child!(cfd_log, "terminal in the container: {:?}", e);
+        }
+    }
+
     if to_new.contains(CloneFlags::CLONE_NEWNS) {
         mount::finish_rootfs(cfd_log, &spec, &oci_process)?;
     }
@@ -1046,6 +1057,11 @@ impl BaseContainer for LinuxContainer {
         let child_stdout: std::process::Stdio;
         let child_stderr: std::process::Stdio;
 
+        // The process takes a pty of the container's once it is in there,
+        // and sends the master back. Until then, and in a container without
+        // a devpts, its terminal is the one opened here.
+        let mut terminal = None;
+
         if tty {
             let pseudo = pty::openpty(None, None)?;
             let _ = fcntl::fcntl(&pseudo.master, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))
@@ -1053,9 +1069,7 @@ impl BaseContainer for LinuxContainer {
             let _ = fcntl::fcntl(&pseudo.slave, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))
                 .map_err(|e| warn!(logger, "fcntl pseudo.slave {:?}", e));
 
-            // Transfer ownership of master to raw fd for multiple uses
-            let master_raw = pseudo.master.into_raw_fd();
-            p.term_master = Some(master_raw);
+            terminal = Some((pseudo.master, console::pty_channel()?));
 
             let slave_raw = pseudo.slave.into_raw_fd();
             child_stdin = unsafe { std::process::Stdio::from_raw_fd(slave_raw) };
@@ -1066,40 +1080,6 @@ impl BaseContainer for LinuxContainer {
             child_stderr =
                 unsafe { std::process::Stdio::from_raw_fd(unistd::dup(&slave_fd)?.into_raw_fd()) };
             std::mem::forget(slave_fd); // Don't close - stdin owns it
-
-            if let Some(proc_io) = &mut p.proc_io {
-                // A reference count used to clean up the term master fd.
-                let term_closer = Arc::from(unsafe { File::from_raw_fd(master_raw) });
-
-                // Copy from stdin to term_master
-                if let Some(mut stdin_stream) = proc_io.stdin.take() {
-                    let mut term_master = unsafe { File::from_raw_fd(master_raw) };
-                    let logger = logger.clone();
-                    let term_closer = term_closer.clone();
-                    tokio::spawn(async move {
-                        let res = tokio::io::copy(&mut stdin_stream, &mut term_master).await;
-                        debug!(logger, "copy from stdin to term_master end: {:?}", res);
-
-                        std::mem::forget(term_master); // Avoid auto closing of term_master
-                        drop(term_closer);
-                    });
-                }
-
-                // Copy from term_master to stdout
-                if let Some(mut stdout_stream) = proc_io.stdout.take() {
-                    let wgw_output = proc_io.wg_output.worker();
-                    let mut term_master = unsafe { File::from_raw_fd(master_raw) };
-                    let logger = logger.clone();
-                    let term_closer = term_closer;
-                    tokio::spawn(async move {
-                        let res = tokio::io::copy(&mut term_master, &mut stdout_stream).await;
-                        debug!(logger, "copy from term_master to stdout end: {:?}", res);
-                        wgw_output.done();
-                        std::mem::forget(term_master); // Avoid auto closing of term_master
-                        drop(term_closer);
-                    });
-                }
-            }
         } else {
             // not using a terminal
             let stdin = p.stdin.unwrap();
@@ -1189,7 +1169,12 @@ impl BaseContainer for LinuxContainer {
             child = child.env(PIDNS_FD, format!("{fd}"));
         }
 
+        if let Some((_, (_, channel))) = &terminal {
+            child = child.env(PTY_FD, format!("{}", channel.as_raw_fd()));
+        }
+
         child.spawn()?;
+        let terminal = terminal.map(|(master, (channel, _))| (master, channel));
 
         // OwnedFd will be automatically closed when dropped
         drop(crfd);
@@ -1244,6 +1229,24 @@ impl BaseContainer for LinuxContainer {
         })?;
 
         info!(logger, "entered namespaces!");
+
+        if let Some((outer, channel)) = terminal {
+            let master = match console::receive_container_pty(channel) {
+                Ok(Some(master)) => master,
+                Ok(None) => {
+                    warn!(logger, "the process has no pty of the container's");
+                    outer
+                }
+                Err(e) => {
+                    // The process may have left the terminal opened here.
+                    let _ = signal::kill(Pid::from_raw(p.pid), Some(Signal::SIGKILL))
+                        .map_err(|e| warn!(logger, "failed to kill process: {:?}", e));
+                    return Err(e);
+                }
+            };
+            p.term_master = Some(master.into_raw_fd());
+            copy_terminal_io(&logger, &mut p);
+        }
 
         if p.init {
             let spec = self.config.spec.as_mut().unwrap();
@@ -1575,6 +1578,49 @@ pub fn setup_child_logger(
             }
         }
     })
+}
+
+/// Copies between the process's streams and the master of its terminal.
+/// Without streams of its own, the process is served by read and write
+/// requests, which use the master as well.
+fn copy_terminal_io(logger: &Logger, p: &mut Process) {
+    let Some(master_raw) = p.term_master else {
+        return;
+    };
+
+    if let Some(proc_io) = &mut p.proc_io {
+        // A reference count used to clean up the term master fd.
+        let term_closer = Arc::from(unsafe { File::from_raw_fd(master_raw) });
+
+        // Copy from stdin to term_master
+        if let Some(mut stdin_stream) = proc_io.stdin.take() {
+            let mut term_master = unsafe { File::from_raw_fd(master_raw) };
+            let logger = logger.clone();
+            let term_closer = term_closer.clone();
+            tokio::spawn(async move {
+                let res = tokio::io::copy(&mut stdin_stream, &mut term_master).await;
+                debug!(logger, "copy from stdin to term_master end: {:?}", res);
+
+                std::mem::forget(term_master); // Avoid auto closing of term_master
+                drop(term_closer);
+            });
+        }
+
+        // Copy from term_master to stdout
+        if let Some(mut stdout_stream) = proc_io.stdout.take() {
+            let wgw_output = proc_io.wg_output.worker();
+            let mut term_master = unsafe { File::from_raw_fd(master_raw) };
+            let logger = logger.clone();
+            let term_closer = term_closer;
+            tokio::spawn(async move {
+                let res = tokio::io::copy(&mut term_master, &mut stdout_stream).await;
+                debug!(logger, "copy from term_master to stdout end: {:?}", res);
+                wgw_output.done();
+                std::mem::forget(term_master); // Avoid auto closing of term_master
+                drop(term_closer);
+            });
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

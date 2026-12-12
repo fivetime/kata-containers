@@ -90,7 +90,8 @@ jobs:
             rpc::tests::test_sigset \
             rpc::tests::test_parse_sigtimedwait
           cargo test -p rustjail --lib -- --nocapture \
-            cgroups::fs::tests::test_memswap_limit_value
+            cgroups::fs::tests::test_memswap_limit_value \
+            console::tests
 
       # The features the deployed agent is built with: `kata-agent
       # --version` in the guest image prints them, and they must match.

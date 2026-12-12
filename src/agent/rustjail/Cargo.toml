@@ -17,7 +17,7 @@ cfg-if.workspace = true
 cgroups.workspace = true
 lazy_static.workspace = true
 libc.workspace = true
-nix.workspace = true
+nix = { features = ["uio"], workspace = true }
 oci-spec.workspace = true
 path-absolutize = "3.1.1"
 protobuf.workspace = true
