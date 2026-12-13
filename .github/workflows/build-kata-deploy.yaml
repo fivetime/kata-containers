@@ -4,8 +4,8 @@
 # workflow; it exists only in this fork.
 #
 # Only the shims are rebuilt, and the guest agent in the guest image is the
-# fork's (AGENT_RELEASE, built by build-guest-agent.yaml from a prod-*-agent
-# branch). The kernel, the hypervisors, the rest of the guest image and the
+# fork's (AGENT_RELEASE, built by build-guest-agent.yaml from a prod-*
+# branch), with the policy file of this branch. The kernel, the hypervisors, the rest of the guest image and the
 # shim configurations are the upstream release's, unchanged: the binaries
 # are swapped inside the release's own component tarballs.
 name: fork | build the kata-deploy image
@@ -214,6 +214,13 @@ jobs:
             { echo "::error::no /usr/bin/kata-agent in the guest image"; exit 1; }
           echo "release agent: $(sudo /mnt/guest/usr/bin/kata-agent --version 2>&1 || true)"
           sudo install -m 0755 agent/kata-agent /mnt/guest/usr/bin/kata-agent
+          # The policy of the agent's own source: a request the image's does
+          # not list is refused, as ResizeVolume was.
+          policy=/mnt/guest/etc/kata-opa/allow-all.rego
+          test "$(sudo readlink /mnt/guest/etc/kata-opa/default-policy.rego)" = allow-all.rego ||
+            { echo "::error::the guest's default policy is not allow-all.rego"; exit 1; }
+          sudo install -m 0644 src/kata-opa/allow-all.rego "$policy"
+          grep -q ResizeVolumeRequest "$policy"
           got=$(sudo /mnt/guest/usr/bin/kata-agent --version)
           sudo sha256sum /mnt/guest/usr/bin/kata-agent
           sudo umount /mnt/guest
