@@ -579,6 +579,22 @@ impl CloudHypervisorInner {
         Ok(())
     }
 
+    /// The VMM opens the disks of the VM it receives by their paths, in its
+    /// own tree (ADR-064).
+    pub(crate) fn migration_admit_disks(&self, disks: Vec<(String, bool)>) -> Result<()> {
+        if self.incoming.is_none() {
+            return Err(anyhow!("migration_invalid: this VM does not receive a migration"));
+        }
+        let Some(tree) = &self.vmm_tree else {
+            return Ok(());
+        };
+        for (path, readonly) in disks {
+            info!(sl!(), "the VM that arrives may open {} (read-only: {})", path, readonly);
+            tree.add_disk(&path, readonly)?;
+        }
+        Ok(())
+    }
+
     /// The VMM carries its own configuration to the destination, taps by
     /// name included: no pins.
     pub(crate) fn migration_networks(&self) -> Result<Vec<NetworkPin>> {

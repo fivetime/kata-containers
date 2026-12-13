@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use anyhow::{anyhow, Context, Result};
 use hypervisor::device::device_manager::DeviceManager;
-use kata_sys_util::mount::{get_mount_path, get_mount_type};
+use kata_sys_util::mount::{get_mount_options, get_mount_path, get_mount_type};
 use kata_types::mount::DirectVolumeMountInfo;
 use nix::sys::{stat, stat::SFlag};
 use oci_spec::runtime as oci;
@@ -95,6 +95,34 @@ pub(crate) async fn handle_direct_volume(
     };
 
     Ok(Some(direct_volume))
+}
+
+/// Nova Kata (ADR-064): the disks (path on the host, read-only) of a
+/// container whose VM arrives with its devices: its root and its raw block
+/// volumes, by the rules that attach them to a VM that boots here.
+pub fn host_disks(
+    rootfs_mounts: &[kata_types::mount::Mount],
+    spec: &oci::Spec,
+) -> Result<Vec<(String, bool)>> {
+    let mut disks = vec![];
+    for mount in rootfs_mounts {
+        if let Some((_, root)) = crate::rootfs::block_rootfs::is_block_rootfs(mount) {
+            disks.push((root.source, false));
+        }
+    }
+    for m in spec.mounts().iter().flatten() {
+        if get_mount_type(m) != KATA_DIRECT_VOLUME_TYPE {
+            continue;
+        }
+        let info = volume_mount_info(&get_mount_path(m.source()))
+            .with_context(|| format!("read the volume of {:?}", m.destination()))?;
+        let read_only = get_mount_options(m.options()).iter().any(|o| o == "ro")
+            || (stat::stat(info.device.as_str())
+                .is_ok_and(|s| SFlag::from_bits_truncate(s.st_mode) == SFlag::S_IFBLK)
+                && crate::volume::utils::is_block_device_readonly(&info.device).unwrap_or(false));
+        disks.push((info.device, read_only));
+    }
+    Ok(disks)
 }
 
 pub(crate) fn is_direct_volume(m: &oci::Mount) -> Result<bool> {

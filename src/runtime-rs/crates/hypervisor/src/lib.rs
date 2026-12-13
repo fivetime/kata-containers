@@ -197,6 +197,13 @@ pub trait Hypervisor: std::fmt::Debug + Send + Sync {
     async fn migration_receive(&self) -> Result<()> {
         Err(anyhow::anyhow!("migration_unsupported: this hypervisor does not live-migrate"))
     }
+
+    /// Nova Kata (ADR-064): the disks (path, read-only) of a VM that arrives
+    /// with its devices, which the VMM opens by the paths of this host. They
+    /// are those of this host's own container, not those the source sends.
+    async fn migration_admit_disks(&self, _disks: Vec<(String, bool)>) -> Result<()> {
+        Ok(())
+    }
     /// The network devices of the running VM, by their guest MAC.
     async fn migration_networks(&self) -> Result<Vec<migration::NetworkPin>> {
         Err(anyhow::anyhow!("migration_unsupported: this hypervisor does not live-migrate"))

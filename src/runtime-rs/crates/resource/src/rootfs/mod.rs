@@ -10,7 +10,7 @@ use agent::Storage;
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use kata_types::mount::Mount;
-mod block_rootfs;
+pub(crate) mod block_rootfs;
 mod erofs_rootfs;
 pub mod virtual_volume;
 

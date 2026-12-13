@@ -135,6 +135,11 @@ impl Hypervisor for CloudHypervisor {
         inner.migration_receive().await
     }
 
+    async fn migration_admit_disks(&self, disks: Vec<(String, bool)>) -> Result<()> {
+        let inner = self.inner.read().await;
+        inner.migration_admit_disks(disks)
+    }
+
     async fn migration_networks(&self) -> Result<Vec<crate::migration::NetworkPin>> {
         let inner = self.inner.read().await;
         inner.migration_networks()

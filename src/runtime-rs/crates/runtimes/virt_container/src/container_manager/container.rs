@@ -154,9 +154,7 @@ impl Container {
         // that receives its devices with the VM (Cloud Hypervisor) takes
         // none from the host's handlers: the guest has them already.
         let migrated_in = migrated_in(&self.spec);
-        let receives_devices = migrated_in
-            && toml_config.runtime.hypervisor_name
-                == kata_types::config::hypervisor::HYPERVISOR_NAME_CH;
+        let receives_devices = receives_devices(&self.spec, &toml_config);
 
         // Nova Kata (ADR-058): the guest kernel names disks in the order they
         // are plugged. A stable device rescue has the instance's disks first
@@ -1668,6 +1666,15 @@ fn migrated_in(spec: &oci::Spec) -> bool {
         .as_ref()
         .map(|annotations| annotations.contains_key(hypervisor::migration::MIGRATE_IN_KEY))
         .unwrap_or(false)
+}
+
+/// Nova Kata (ADR-052): the VMM receives its devices with the VM.
+pub(super) fn receives_devices(
+    spec: &oci::Spec,
+    config: &kata_types::config::TomlConfig,
+) -> bool {
+    migrated_in(spec)
+        && config.runtime.hypervisor_name == kata_types::config::hypervisor::HYPERVISOR_NAME_CH
 }
 
 /// The migrate-in request of the spec, if any.

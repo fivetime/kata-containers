@@ -136,6 +136,18 @@ impl ContainerManager for VirtContainerManager {
             .track(&config.container_id, &config.bundle, &spec)
             .await;
 
+        // Nova Kata (ADR-064): a VMM that receives its devices with the VM
+        // opens them itself, so they are in its tree before the VM comes.
+        let toml_config = self.resource_manager.config().await;
+        if super::container::receives_devices(&spec, &toml_config) {
+            let disks = resource::volume::direct_volume::host_disks(&config.rootfs_mounts, &spec)
+                .context("the disks of the VM that arrives")?;
+            self.hypervisor
+                .migration_admit_disks(disks)
+                .await
+                .context("admit the disks of the VM that arrives")?;
+        }
+
         let mut containers = self.containers.write().await;
         if let Err(e) = container.create(spec).await {
             if let Err(inner_e) = container.cleanup().await {
