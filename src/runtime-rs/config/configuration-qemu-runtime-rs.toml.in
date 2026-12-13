@@ -799,6 +799,15 @@ vfio_mode = "@DEFVFIOMODE@"
 #
 emptydir_mode = "@DEFEMPTYDIRMODE@"
 
+# If enabled, a regular file a container may write to is copied into the guest
+# instead of being shared with it (/etc/hosts, /etc/hostname and
+# /etc/resolv.conf, as a container manager mounts them). Shared, such a file
+# lets a container fill the host's disk, outside any quota of its own.
+# What is written stays in the guest, and later changes made on the host are
+# not seen there: mount files that are updated from the host read-only.
+# (default: false)
+#copy_writable_files = true
+
 # Enabled experimental feature list, format: ["a", "b"].
 # Experimental features are features not stable enough for production,
 # they may break compatibility, and are prepared for a big version bump.

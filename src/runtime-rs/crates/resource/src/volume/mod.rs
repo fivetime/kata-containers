@@ -8,6 +8,7 @@ pub(crate) mod block_emptydir_volume;
 mod block_volume;
 mod default_volume;
 mod ephemeral_volume;
+mod guest_file_volume;
 pub mod hugepage;
 mod local_volume;
 mod share_fs_volume;
@@ -38,6 +39,7 @@ pub struct VolumeContext<'a> {
     pub sid: &'a str,
     pub agent: Arc<dyn Agent>,
     pub emptydir_mode: &'a str,
+    pub copy_writable_files: bool,
     pub fs_sharing_supported: bool,
     pub block_device_discard_supported: bool,
 }
@@ -173,6 +175,12 @@ impl VolumeResource {
                 Arc::new(
                     hugepage::Hugepage::new(m, hugepage_limits, options)
                         .with_context(|| format!("handle hugepages {m:?}"))?,
+                )
+            } else if ctx.copy_writable_files && guest_file_volume::is_writable_file(m, read_only) {
+                Arc::new(
+                    guest_file_volume::GuestFileVolume::new(m, cid, &ctx.agent)
+                        .await
+                        .with_context(|| format!("new guest file volume {m:?}"))?,
                 )
             } else if share_fs_volume::is_share_fs_volume(m) {
                 Arc::new(

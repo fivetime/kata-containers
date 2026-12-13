@@ -37,6 +37,7 @@ use self::fs_handler::{OverlayfsHandler, VirtioFsHandler};
 use self::image_pull_handler::ImagePullHandler;
 use self::local_handler::LocalHandler;
 use self::multi_layer_erofs::{handle_multi_layer_erofs_group, is_multi_layer_storage};
+use self::sub_path_handler::SubPathHandler;
 use crate::mount::{baremount, is_mounted, remove_mounts};
 use crate::sandbox::Sandbox;
 
@@ -47,6 +48,7 @@ mod fs_handler;
 mod image_pull_handler;
 mod local_handler;
 pub mod multi_layer_erofs;
+mod sub_path_handler;
 
 const RW_MASK: u32 = 0o660;
 const RO_MASK: u32 = 0o440;
@@ -149,6 +151,7 @@ lazy_static! {
             Arc::new(VirtioBlkPciHandler {}),
             Arc::new(EphemeralHandler {}),
             Arc::new(LocalHandler {}),
+            Arc::new(SubPathHandler {}),
             Arc::new(PmemHandler {}),
             Arc::new(OverlayfsHandler {}),
             Arc::new(ScsiHandler {}),

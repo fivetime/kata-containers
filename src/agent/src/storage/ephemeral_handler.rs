@@ -58,14 +58,12 @@ impl StorageHandler for EphemeralHandler {
                 .context("allocate hugepages")?;
             common_storage_handler(ctx.logger, &storage)?;
         } else if !storage.options.is_empty() {
-            // By now we only support one option field: "fsGroup" which
-            // isn't an valid mount option, thus we should remove it when
-            // do mount.
+            // "fsgid" isn't a valid mount option, thus we should remove it
+            // when do mount. The others, such as the size, are tmpfs's own.
             let opts = parse_options(&storage.options);
-            storage.options = Default::default();
+            storage.options.retain(|opt| !opt.starts_with(FS_GID_EQ));
             common_storage_handler(ctx.logger, &storage)?;
 
-            // ephemeral_storage didn't support mount options except fsGroup.
             if let Some(fsgid) = opts.get(KATA_MOUNT_OPTION_FS_GID) {
                 let gid = fsgid.parse::<u32>()?;
 
