@@ -14,7 +14,7 @@
 use std::ffi::CString;
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{self, Read};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
@@ -537,20 +537,24 @@ impl VmmJail {
 #[derive(Debug)]
 pub struct VmmTree {
     root: File,
+    mounts: File,
     user: u32,
 }
 
 impl VmmTree {
     /// `pid` is a VMM that was started and not yet waited for.
     pub fn new(pid: u32, user: &VmmUser) -> Result<Self> {
-        let path = format!("/proc/{pid}/root");
-        let root = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC)
-            .open(&path)
-            .with_context(|| format!("vmm_jail: open {path}"))?;
+        let open = |name: &str, flags: libc::c_int| {
+            let path = format!("/proc/{pid}/{name}");
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(flags | libc::O_CLOEXEC)
+                .open(&path)
+                .with_context(|| format!("vmm_jail: open {path}"))
+        };
         Ok(Self {
-            root,
+            root: open("root", libc::O_PATH | libc::O_DIRECTORY)?,
+            mounts: open("ns/mnt", 0)?,
             user: user.id(),
         })
     }
@@ -568,13 +572,15 @@ impl VmmTree {
         Ok(Path::new(&format!("/proc/self/fd/{}", self.root.as_raw_fd())).join(relative))
     }
 
-    /// The disk at `path` on the host, at the same path in the tree: a node
-    /// of the VMM's own, and none of the other disks beside it.
-    pub fn add_disk(&self, path: &str) -> Result<()> {
+    /// The disk at `path` on the host, at the same path in the tree, and none
+    /// of the other disks beside it: a node for a block device, the file
+    /// itself for a file.
+    pub fn add_disk(&self, path: &str, readonly: bool) -> Result<()> {
         let metadata =
             std::fs::metadata(path).with_context(|| format!("vmm_jail: look at {path}"))?;
-        if !metadata.file_type().is_block_device() {
-            bail!("vmm_jail: {path} is not a block device");
+        let kind = metadata.file_type();
+        if !kind.is_block_device() && !kind.is_file() {
+            bail!("vmm_jail: {path} is neither a block device nor a file");
         }
         let node = self.path(path)?;
         if let Some(parent) = node.parent() {
@@ -585,13 +591,35 @@ impl VmmTree {
                 .with_context(|| format!("vmm_jail: make the directory of {path}"))?;
         }
         self.remove_disk(path)?;
+        if kind.is_file() {
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0)
+                .open(&node)
+                .with_context(|| format!("vmm_jail: make the place of {path}"))?;
+            let mount = owned_mount(path, metadata.uid(), metadata.gid(), self.user, readonly)
+                .with_context(|| format!("vmm_jail: map the owner of {path}"))?;
+            return attach_mount(&self.mounts, &mount, path)
+                .with_context(|| format!("vmm_jail: put {path} in its place"));
+        }
         let name = path_cstring(&node)?;
-        let made = unsafe { libc::mknod(name.as_ptr(), libc::S_IFBLK | 0o600, metadata.rdev()) };
+        // The VMM is the node's group and not its owner, who could change the
+        // mode of a disk that is only to be read.
+        let made = unsafe {
+            if libc::mknod(name.as_ptr(), libc::S_IFBLK, metadata.rdev()) != 0 {
+                -1
+            } else if libc::lchown(name.as_ptr(), 0, self.user) != 0 {
+                -1
+            } else {
+                libc::chmod(name.as_ptr(), if readonly { 0o440 } else { 0o660 })
+            }
+        };
         if made != 0 {
             return Err(io::Error::last_os_error())
                 .with_context(|| format!("vmm_jail: make the node of {path}"));
         }
-        give_away(&node, self.user)
+        Ok(())
     }
 
     /// Called before the disk is unmapped: its number may be another
@@ -604,6 +632,123 @@ impl VmmTree {
             _ => Ok(()),
         }
     }
+}
+
+fn check_call(result: libc::c_long) -> io::Result<libc::c_int> {
+    if result < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(result as libc::c_int)
+}
+
+/// A mount of the file `path` alone in which its owner is `user`. The file
+/// keeps the owner it has on the host.
+fn owned_mount(path: &str, uid: u32, gid: u32, user: u32, readonly: bool) -> Result<OwnedFd> {
+    let name = path_cstring(Path::new(path))?;
+    let flags = libc::OPEN_TREE_CLONE | libc::OPEN_TREE_CLOEXEC;
+    let mount = unsafe {
+        OwnedFd::from_raw_fd(
+            check_call(libc::syscall(
+                libc::SYS_open_tree,
+                libc::AT_FDCWD,
+                name.as_ptr(),
+                flags,
+            ))
+            .context("open_tree")?,
+        )
+    };
+    let owners = owner_map(uid, gid, user)?;
+    let mut attributes: libc::mount_attr = unsafe { std::mem::zeroed() };
+    attributes.attr_set = (libc::MOUNT_ATTR_IDMAP
+        | libc::MOUNT_ATTR_NOSUID
+        | libc::MOUNT_ATTR_NODEV
+        | libc::MOUNT_ATTR_NOEXEC) as u64;
+    if readonly {
+        attributes.attr_set |= libc::MOUNT_ATTR_RDONLY as u64;
+    }
+    attributes.userns_fd = owners.as_raw_fd() as u64;
+    check_call(unsafe {
+        libc::syscall(
+            libc::SYS_mount_setattr,
+            mount.as_raw_fd(),
+            c_str!(""),
+            libc::AT_EMPTY_PATH,
+            &attributes as *const libc::mount_attr,
+            std::mem::size_of::<libc::mount_attr>(),
+        )
+    })
+    .context("mount_setattr")?;
+    Ok(mount)
+}
+
+/// A user namespace that says `uid` and `gid` are `user`. A process has to
+/// make it, and only for as long as it takes to open it.
+fn owner_map(uid: u32, gid: u32, user: u32) -> Result<File> {
+    let mut ready = [0; 2];
+    let mut done = [0; 2];
+    check_call(unsafe { libc::pipe2(ready.as_mut_ptr(), libc::O_CLOEXEC) } as _).context("pipe")?;
+    let ready = unsafe { ready.map(|fd| OwnedFd::from_raw_fd(fd)) };
+    check_call(unsafe { libc::pipe2(done.as_mut_ptr(), libc::O_CLOEXEC) } as _).context("pipe")?;
+    let done = unsafe { done.map(|fd| OwnedFd::from_raw_fd(fd)) };
+    let child = check_call(unsafe { libc::fork() } as _).context("fork")?;
+    if child == 0 {
+        // Only system calls: the shim has other threads.
+        unsafe {
+            let mut byte = [0u8; 1];
+            libc::close(done[1].as_raw_fd());
+            let made = libc::unshare(libc::CLONE_NEWUSER);
+            if made == 0 {
+                libc::write(ready[1].as_raw_fd(), byte.as_ptr().cast(), 1);
+                libc::read(done[0].as_raw_fd(), byte.as_mut_ptr().cast(), 1);
+            }
+            libc::_exit(made);
+        }
+    }
+    let [ready, writer] = ready;
+    drop(writer);
+    let map = || -> Result<File> {
+        let mut byte = [0u8; 1];
+        File::from(ready)
+            .read_exact(&mut byte)
+            .context("make a user namespace")?;
+        std::fs::write(format!("/proc/{child}/uid_map"), format!("{uid} {user} 1"))
+            .context("map the user")?;
+        std::fs::write(format!("/proc/{child}/gid_map"), format!("{gid} {user} 1"))
+            .context("map the group")?;
+        File::open(format!("/proc/{child}/ns/user")).context("open the user namespace")
+    };
+    let mapped = map();
+    drop(done);
+    unsafe { libc::waitpid(child, std::ptr::null_mut(), 0) };
+    mapped
+}
+
+/// Puts `mount` at `path` of the mount namespace `mounts`, from a thread that
+/// ends with it: a thread does not leave a namespace it shares a root with.
+fn attach_mount(mounts: &File, mount: &OwnedFd, path: &str) -> Result<()> {
+    let target = path_cstring(Path::new(path))?;
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| -> Result<()> {
+                unsafe {
+                    check_call(libc::unshare(libc::CLONE_FS) as _).context("unshare")?;
+                    check_call(libc::setns(mounts.as_raw_fd(), libc::CLONE_NEWNS) as _)
+                        .context("setns")?;
+                    check_call(libc::syscall(
+                        libc::SYS_move_mount,
+                        mount.as_raw_fd(),
+                        c_str!(""),
+                        libc::AT_FDCWD,
+                        target.as_ptr(),
+                        libc::MOVE_MOUNT_F_EMPTY_PATH,
+                    ))
+                    .context("move_mount")?;
+                }
+                Ok(())
+            })
+            .join()
+            .map_err(|_| anyhow!("vmm_jail: the mounting thread panicked"))?
+    })
 }
 
 /// A socket the VMM made. Its directory is the VMM's, which may have put
@@ -674,7 +819,9 @@ fn check(step: &'static str, result: libc::c_int) -> Step<libc::c_int> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::Permissions;
     use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
 
@@ -852,7 +999,7 @@ mod tests {
             .unwrap();
         let script = format!(
             "while read x; do
-             [ -b {disk} ] && [ -O {disk} ] && echo disk || echo none
+             [ -b {disk} ] && [ -r {disk} ] && [ -w {disk} ] && echo disk || echo none
              (true >/x) 2>/dev/null && echo written || echo kept
              (rm -f {disk}) 2>/dev/null; [ -e {disk} ] && echo stays || echo gone
              (true >{sockets}/s) 2>/dev/null && echo sockets || echo refused
@@ -874,16 +1021,18 @@ mod tests {
         let tree = VmmTree::new(vmm.id(), &user).unwrap();
         let path = disk.to_str().unwrap();
         assert_eq!(ask(), ["none", "kept", "gone", "sockets"]);
-        tree.add_disk(path).unwrap();
+        tree.add_disk(path, false).unwrap();
         // Twice is once: an attach that is tried again.
-        tree.add_disk(path).unwrap();
+        tree.add_disk(path, false).unwrap();
         assert_eq!(ask(), ["disk", "kept", "stays", "sockets"]);
+        tree.add_disk(path, true).unwrap();
+        assert_eq!(ask(), ["none", "kept", "stays", "sockets"]);
         tree.remove_disk(path).unwrap();
         tree.remove_disk(path).unwrap();
         assert_eq!(ask(), ["none", "kept", "gone", "sockets"]);
         assert!(disk.exists());
-        assert!(tree.add_disk("/dev/../dev/null").is_err());
-        assert!(tree.add_disk("/dev/null").is_err());
+        assert!(tree.add_disk("/dev/../dev/null", false).is_err());
+        assert!(tree.add_disk("/dev/null", false).is_err());
 
         // The VMM's directory is not to be trusted.
         std::os::unix::fs::symlink("/run/systemd/notify", sockets.join("link")).unwrap();
@@ -897,6 +1046,62 @@ mod tests {
         vmm.wait().unwrap();
         tree.remove_disk(path).unwrap();
         assert!(disk.exists());
+    }
+
+    #[test]
+    #[serial]
+    fn a_file_is_a_disk_of_the_vmms_and_keeps_its_owner() {
+        if !can_jail() {
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        // A root of the snapshotter's: its own, for nobody else, by a link.
+        let images = directory.path().join("images");
+        std::fs::create_dir(&images).unwrap();
+        for name in ["root", "other"] {
+            std::fs::write(images.join(name), "host\n").unwrap();
+            std::fs::set_permissions(images.join(name), Permissions::from_mode(0o600)).unwrap();
+        }
+        let disk = directory.path().join("disks/root");
+        std::fs::create_dir(directory.path().join("disks")).unwrap();
+        std::os::unix::fs::symlink(images.join("root"), &disk).unwrap();
+        let path = disk.to_str().unwrap();
+        let user = VmmUser::allocate_in(directory.path(), "nova-a", 8).unwrap();
+        let mut jail = jail(directory.path(), &user);
+        jail.keep_open();
+        let script = format!(
+            "while read x; do
+             read text <{path} && echo $text || echo nothing
+             (echo guest >{path}) 2>/dev/null && echo written || echo kept
+             [ -O {path} ] && echo owned || echo foreign
+             [ -e {images} ] && echo leaked || echo alone
+             done 2>/dev/null",
+            images = images.display(),
+        );
+        let mut command = Command::new("/usr/bin/sh");
+        command.args(["-c", &script]);
+        command.stdin(Stdio::piped()).stdout(Stdio::piped());
+        unsafe { command.pre_exec(move || jail.enter()) };
+        let mut vmm = command.spawn().unwrap();
+        let mut orders = vmm.stdin.take().unwrap();
+        let mut lines = BufReader::new(vmm.stdout.take().unwrap()).lines();
+        let mut ask = || {
+            orders.write_all(b"\n").unwrap();
+            [(); 4].map(|()| lines.next().unwrap().unwrap())
+        };
+        let tree = VmmTree::new(vmm.id(), &user).unwrap();
+        tree.add_disk(path, true).unwrap();
+        assert_eq!(ask(), ["host", "kept", "owned", "alone"]);
+        tree.add_disk(path, false).unwrap();
+        assert_eq!(ask(), ["host", "written", "owned", "alone"]);
+        tree.remove_disk(path).unwrap();
+        assert_eq!(ask()[0], "nothing");
+        let root = std::fs::metadata(images.join("root")).unwrap();
+        assert_eq!((root.uid(), root.mode() & 0o777), (0, 0o600));
+        assert_eq!(std::fs::read(images.join("root")).unwrap(), b"guest\n");
+        assert_eq!(std::fs::read(images.join("other")).unwrap(), b"host\n");
+        vmm.kill().unwrap();
+        vmm.wait().unwrap();
     }
 
     #[test]

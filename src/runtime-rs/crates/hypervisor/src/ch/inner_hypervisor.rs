@@ -695,9 +695,12 @@ impl CloudHypervisorInner {
         };
         match device {
             DeviceType::BlockModern(block) => {
-                let path = block.lock().await.config.path_on_host.clone();
+                let (path, readonly) = {
+                    let config = &block.lock().await.config;
+                    (config.path_on_host.clone(), config.is_readonly)
+                };
                 if !self.is_vm_boot_file(&path) {
-                    tree.add_disk(&path)?;
+                    tree.add_disk(&path, readonly)?;
                 }
                 Ok(())
             }
