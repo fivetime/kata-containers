@@ -151,7 +151,12 @@ async fn direct_volume_resize_handler(
 
     match result {
         Ok(_) => Ok(Response::new(Full::new(Bytes::from("")))),
-        _ => Err(anyhow!("handler: Failed to resize volume")),
+        // Said to the caller, who is the one waiting for the size.
+        Err(e) => Ok(Response::builder()
+            .status(StatusCode::INTERNAL_SERVER_ERROR)
+            .body(Full::new(Bytes::from(format!(
+                "Failed to resize volume: {e:#}"
+            ))))?),
     }
 }
 

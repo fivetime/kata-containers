@@ -87,7 +87,7 @@ use crate::passfd_io;
 use crate::pci;
 use crate::random;
 use crate::sandbox::{Sandbox, SandboxError};
-use crate::storage::{add_storages, update_ephemeral_mounts, STORAGE_HANDLERS};
+use crate::storage::{add_storages, grow_filesystem, update_ephemeral_mounts, STORAGE_HANDLERS};
 use crate::util;
 use crate::version::{AGENT_VERSION, API_VERSION};
 use crate::AGENT_CONFIG;
@@ -1863,10 +1863,11 @@ impl agent_ttrpc::AgentService for AgentService {
         trace_rpc_call!(ctx, "resize_volume", req);
         is_allowed(&req).await?;
 
-        Err(ttrpc_error(
-            ttrpc::Code::UNIMPLEMENTED,
-            "resize_volume is not implemented in kata-agent",
-        ))
+        grow_filesystem(Path::new(&req.volume_guest_path), req.size)
+            .await
+            .map_ttrpc_err(|e| format!("{e:#}"))?;
+
+        Ok(Empty::new())
     }
 
     async fn add_swap(

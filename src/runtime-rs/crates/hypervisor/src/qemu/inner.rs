@@ -36,7 +36,7 @@ use qapi_qmp::MigrationStatus;
 use std::cmp::Ordering;
 use std::convert::{TryFrom, TryInto};
 use std::fs;
-use std::io;
+use std::io::{self, Seek, SeekFrom};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -1527,6 +1527,23 @@ impl QemuInner {
 
     pub(crate) async fn update_device(&mut self, device: DeviceType) -> Result<()> {
         info!(sl!(), "QemuInner::update_device() {:?}", &device);
+
+        if let DeviceType::BlockModern(block) = &device {
+            // The one thing that can change under a plugged block device is
+            // its size.
+            let (index, path) = {
+                let block = block.lock().await;
+                (block.config.index, block.config.path_on_host.clone())
+            };
+            let size = fs::File::open(&path)
+                .and_then(|mut f| f.seek(SeekFrom::End(0)))
+                .with_context(|| format!("size of {path}"))?;
+            return self
+                .qmp
+                .as_mut()
+                .ok_or_else(|| anyhow!("QMP not initialised; cannot resize {path}"))?
+                .resize_block_device(index, size);
+        }
 
         Ok(())
     }

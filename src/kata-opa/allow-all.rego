@@ -29,6 +29,7 @@ default ReadStreamRequest := true
 default RemoveContainerRequest := true
 default RemoveStaleVirtiofsShareMountsRequest := true
 default ReseedRandomDevRequest := true
+default ResizeVolumeRequest := true
 default ResumeContainerRequest := true
 default SetGuestDateTimeRequest := true
 default SetPolicyRequest := true
