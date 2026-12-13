@@ -160,6 +160,9 @@ where
             state.bytes += n as u64;
         }
         to.write_all(&buffer[..n]).await.context("write")?;
+        // TLS keeps what the connection did not take at once until it is
+        // flushed; both VMMs would wait for it forever.
+        to.flush().await.context("flush")?;
         if requests && max_bandwidth > 0 {
             sent += n as u64;
             let due = Duration::from_secs_f64(sent as f64 / max_bandwidth as f64);
