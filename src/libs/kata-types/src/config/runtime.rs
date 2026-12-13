@@ -157,6 +157,15 @@ pub struct Runtime {
     #[serde(default)]
     pub emptydir_mode: String,
 
+    /// If enabled, a host file bind mounted into a container with write access is copied into
+    /// the guest instead of being shared, so what the container writes to it stays in the
+    /// guest's memory. The files a container engine provides (/etc/hosts, /etc/resolv.conf,
+    /// /etc/hostname) are such files; shared, a container can append to them without limit on
+    /// the host's disk. Later changes of the file on the host are not seen by the container.
+    /// Files mounted read-only, and directories, are shared as before.
+    #[serde(default)]
+    pub copy_writable_files: bool,
+
     /// Determines how VFIO devices should be be presented to the container.
     ///
     /// Options:

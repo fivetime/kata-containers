@@ -608,7 +608,7 @@ impl ShareFsVolume {
         Ok(volume)
     }
 
-    async fn copy_file_to_guest(
+    pub(crate) async fn copy_file_to_guest(
         src: &Path,
         guest_path: &str,
         agent: &Arc<dyn Agent>,

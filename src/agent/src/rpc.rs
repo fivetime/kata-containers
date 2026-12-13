@@ -119,6 +119,7 @@ use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 
 use kata_types::k8s;
+use kata_types::mount::KATA_GUEST_FILES_DIR;
 
 pub const CONTAINER_BASE: &str = "/run/kata-containers";
 const MODPROBE_PATH: &str = "/sbin/modprobe";
@@ -1763,7 +1764,13 @@ impl agent_ttrpc::AgentService for AgentService {
         is_allowed(&req).await?;
 
         // Potentially untrustworthy data from the host needs to go into the shared dir.
-        let root_path = PathBuf::from(KATA_GUEST_SHARE_DIR);
+        // The shared directory is the host's when a filesystem is shared; files that must not
+        // be go to a directory of the guest's own.
+        let root_path = if req.path.starts_with(KATA_GUEST_FILES_DIR) {
+            PathBuf::from(KATA_GUEST_FILES_DIR)
+        } else {
+            PathBuf::from(KATA_GUEST_SHARE_DIR)
+        };
         do_copy_file(&req, &root_path).map_ttrpc_err(same)?;
 
         Ok(Empty::new())

@@ -19,14 +19,14 @@ use oci_spec::runtime as oci;
 use tokio::sync::RwLock;
 
 use crate::volume::{
-    direct_volumes::KATA_DIRECT_VOLUME_TYPE,
+    direct_volumes::{guest_volume, KATA_DIRECT_VOLUME_TYPE},
     utils::{handle_block_volume, is_block_device_readonly},
     Volume,
 };
 
 #[derive(Clone)]
 pub(crate) struct RawblockVolume {
-    storage: Option<agent::Storage>,
+    storages: Vec<agent::Storage>,
     mount: oci::Mount,
     device_id: String,
 }
@@ -61,6 +61,15 @@ impl RawblockVolume {
                 mount_info.volume_type
             ));
         }
+
+        // Shared, the device is plugged and mounted once for the pod, with the access the
+        // registration gives; whether this container may write is a matter of its own bind.
+        let shared_in_pod = guest_volume::is_shared_in_pod(mount_info);
+        let read_only = if shared_in_pod {
+            mount_info.options.iter().any(|o| o == "ro")
+        } else {
+            read_only
+        };
 
         // For a real block device, honor its host read-only flag (BLKROGET) in
         // addition to the mount-derived intent, so a device marked read-only on
@@ -106,10 +115,20 @@ impl RawblockVolume {
         .await
         .context("do handle block volume failed")?;
 
+        let (mut storage, mut mount, device_id) = block_volume;
+        let mut storages = vec![];
+        if shared_in_pod {
+            storage.fs_type = mount_info.fs_type.clone();
+            let source = storage.source.clone();
+            (storages, mount) = guest_volume::shared_mount(storage, &source, m, mount_info)?;
+        } else {
+            storages.push(storage);
+        }
+
         Ok(Self {
-            storage: Some(block_volume.0),
-            mount: block_volume.1,
-            device_id: block_volume.2,
+            storages,
+            mount,
+            device_id,
         })
     }
 }
@@ -121,13 +140,7 @@ impl Volume for RawblockVolume {
     }
 
     fn get_storage(&self) -> Result<Vec<agent::Storage>> {
-        let s = if let Some(s) = self.storage.as_ref() {
-            vec![s.clone()]
-        } else {
-            vec![]
-        };
-
-        Ok(s)
+        Ok(self.storages.clone())
     }
 
     async fn cleanup(&self, device_manager: &RwLock<DeviceManager>) -> Result<()> {

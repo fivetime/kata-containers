@@ -44,6 +44,14 @@ pub const KATA_VOLUME_OVERLAYFS_CREATE_DIR: &str =
 /// Key to request filesystem creation for a fresh block volume.
 pub const KATA_BLOCK_VOLUME_CREATE_FS: &str = "create_filesystem";
 
+/// KATA_VOLUME_SUB_PATH is the storage driver option naming the directory or file inside a
+/// volume that is to be mounted, relative to the volume's root.
+pub const KATA_VOLUME_SUB_PATH: &str = "sub_path";
+
+/// KATA_GUEST_FILES_DIR is where the guest keeps its own copies of host files which containers
+/// may write to. It is guest memory, unlike the shared directory, which is the host's.
+pub const KATA_GUEST_FILES_DIR: &str = "/run/kata-containers/sandbox/files/";
+
 /// SANDBOX_BIND_MOUNTS_DIR is for sandbox bindmounts
 pub const SANDBOX_BIND_MOUNTS_DIR: &str = "sandbox-mounts";
 
