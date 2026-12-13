@@ -84,6 +84,7 @@ use resource::coco_data::initdata::{
 use resource::coco_data::initdata_block;
 use resource::manager::ManagerArgs;
 use resource::network::{dan_config_path, DanNetworkConfig, NetworkConfig, NetworkWithNetNsConfig};
+use resource::volume::direct_volumes::guest_volume::grow_shared_volume;
 use resource::{ResourceConfig, ResourceManager};
 use runtime_spec as spec;
 use std::collections::HashSet;
@@ -1968,7 +1969,14 @@ impl Sandbox for VirtSandbox {
         Ok(result.data)
     }
 
-    async fn direct_volume_resize(&self, resize_req: agent::ResizeVolumeRequest) -> Result<()> {
+    async fn direct_volume_resize(&self, mut resize_req: agent::ResizeVolumeRequest) -> Result<()> {
+        // A caller on the host knows the volume by its bind source.
+        let device_manager = self.resource_manager.get_device_manager().await;
+        if let Some(guest_path) =
+            grow_shared_volume(&device_manager, &resize_req.volume_guest_path).await?
+        {
+            resize_req.volume_guest_path = guest_path;
+        }
         self.agent
             .resize_volume(resize_req)
             .await

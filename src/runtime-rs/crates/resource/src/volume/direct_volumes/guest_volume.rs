@@ -36,7 +36,9 @@ use oci_spec::runtime as oci;
 use rand::RngExt;
 use tokio::sync::RwLock;
 
+use crate::block_device::agent_storage_source_from_block_config;
 use crate::volume::{
+    direct_volumes::{volume_mount_info, KATA_DIRECT_VOLUME_TYPE},
     utils::{KATA_MOUNT_BIND_TYPE, KATA_MOUNT_RBIND_TYPE},
     Volume,
 };
@@ -73,6 +75,40 @@ fn fs_group(mount_info: &DirectVolumeMountInfo) -> Result<Option<FSGroup>> {
     }))
 }
 
+fn shared_mount_point(volume_id: &str) -> String {
+    format!(
+        "{}/storage/{}",
+        kata_guest_sandbox_dir(),
+        URL_SAFE.encode(volume_id)
+    )
+}
+
+/// Pass a larger host device on to the VM.
+///
+/// `volume_path` is the bind source a container of the sandbox was given.
+/// Returns where the volume is mounted in the guest, whose filesystem is
+/// then to be grown; nothing if the path does not name such a volume.
+pub async fn grow_shared_volume(
+    device_manager: &RwLock<DeviceManager>,
+    volume_path: &str,
+) -> Result<Option<String>> {
+    let Ok(mount_info) = volume_mount_info(volume_path) else {
+        return Ok(None);
+    };
+    if !is_shared_in_pod(&mount_info) || mount_info.volume_type != KATA_DIRECT_VOLUME_TYPE {
+        return Ok(None);
+    }
+    let config = device_manager
+        .read()
+        .await
+        .resize_block_device(&mount_info.device)
+        .await
+        .with_context(|| format!("resize the device of {volume_path}"))?;
+    Ok(Some(shared_mount_point(
+        &agent_storage_source_from_block_config(&config)?,
+    )))
+}
+
 /// The storages that put the volume in the guest and the mount that binds it
 /// into the container.
 ///
@@ -85,7 +121,7 @@ pub(crate) fn shared_mount(
     mount_info: &DirectVolumeMountInfo,
 ) -> Result<(Vec<Storage>, oci::Mount)> {
     let sandbox_dir = kata_guest_sandbox_dir();
-    base.mount_point = format!("{sandbox_dir}/storage/{}", URL_SAFE.encode(volume_id));
+    base.mount_point = shared_mount_point(volume_id);
     base.fs_group = fs_group(mount_info)?;
 
     let mut source = base.mount_point.clone();

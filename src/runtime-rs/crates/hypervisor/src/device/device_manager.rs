@@ -137,6 +137,25 @@ impl DeviceManager {
         pairs
     }
 
+    /// Have the hypervisor take up the size the host device has now.
+    ///
+    /// Returns the device's configuration, by which the guest knows it.
+    pub async fn resize_block_device(&self, path_on_host: &str) -> Result<BlockConfigModern> {
+        for device in self.devices.values() {
+            let info = device.lock().await.get_device_info().await;
+            let DeviceType::BlockModern(block) = &info else {
+                continue;
+            };
+            let config = block.lock().await.config.clone();
+            if config.path_on_host != path_on_host {
+                continue;
+            }
+            self.hypervisor.update_device(info.clone()).await?;
+            return Ok(config);
+        }
+        Err(anyhow!("{path_on_host} is not plugged into this sandbox"))
+    }
+
     async fn get_block_device_info(&self) -> BlockDeviceInfo {
         self.hypervisor.hypervisor_config().await.blockdev_info
     }

@@ -1698,6 +1698,19 @@ impl Qmp {
     }
 
     /// Hotunplug block device.
+    /// Tell QEMU, and through it the guest, the size a block device has now.
+    pub fn resize_block_device(&mut self, index: u64, size: u64) -> Result<()> {
+        let node_name = block_node_name(index);
+        self.qmp
+            .execute(&qapi_qmp::block_resize {
+                device: None,
+                node_name: Some(node_name.clone()),
+                size: i64::try_from(size).context("block device size")?,
+            })
+            .map(|_| ())
+            .map_err(|e| anyhow!("block_resize for {}: {:?}", node_name, e))
+    }
+
     pub fn hotunplug_block_device(&mut self, block_driver: &str, index: u64) -> Result<()> {
         let node_name = block_node_name(index);
 
@@ -1808,6 +1821,14 @@ impl Qmp {
             .context("get device by qdev_id failed")?;
 
         Ok(Some(pci_path))
+    }
+
+    #[cfg(test)]
+    fn device_exists(&mut self, device_name: &str) -> Result<bool> {
+        let devices = self.qmp.execute(&qapi_qmp::qom_list {
+            path: "/machine/peripheral".to_owned(),
+        })?;
+        Ok(devices.iter().any(|device| device.name == device_name))
     }
 
     pub fn qmp_stop(&mut self) -> Result<()> {
