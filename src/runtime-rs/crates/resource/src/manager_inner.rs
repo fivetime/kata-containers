@@ -21,7 +21,9 @@ use hypervisor::{
     vfio_device::{is_iommufd_devices_cdev_path, is_vfio_ap_device, VfioDeviceBase},
     BlockConfigModern, BlockDeviceAio, Hypervisor, VfioConfig,
 };
-use kata_types::mount::{kata_guest_sandbox_dir, Mount, KATA_EPHEMERAL_VOLUME_TYPE, SHM_DIR};
+use kata_types::mount::{
+    kata_guest_sandbox_dir, Mount, KATA_EPHEMERAL_VOLUME_TYPE, SHM_DIR, STORAGE_INTERFACE_PREFIX,
+};
 use kata_types::{
     config::{hypervisor::TopologyConfigInfo, TomlConfig},
     device::{DRIVER_VFIO_AP_COLD_TYPE, DRIVER_VFIO_AP_TYPE},
@@ -422,6 +424,8 @@ impl ResourceManagerInner {
         let neighbors: Vec<ARPNeighbor> = all_neighbors
             .iter()
             .filter(|n| n.state == NUD_PERMANENT as i32)
+            // The guest keeps those in a namespace of their own.
+            .filter(|n| !n.device.starts_with(STORAGE_INTERFACE_PREFIX))
             .cloned()
             .collect();
         if !neighbors.is_empty() {

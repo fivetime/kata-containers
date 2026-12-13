@@ -11,11 +11,13 @@ use std::sync::Arc;
 use anyhow::{anyhow, Context, Result};
 use kata_types::device::DRIVER_VOLUME_SUB_PATH_TYPE;
 use kata_types::mount::{StorageDevice, KATA_VOLUME_SUB_PATH};
+use nix::errno::Errno;
+use nix::mount::{umount2, MntFlags};
 use protocols::agent::Storage;
 use safe_path::{PinnedPathBuf, ScopedDirBuilder};
 use tracing::instrument;
 
-use crate::storage::{common_storage_handler, new_device, StorageContext, StorageHandler};
+use crate::storage::{common_storage_handler, StorageContext, StorageHandler};
 
 /// Binds a directory or file inside a volume that is already mounted.
 ///
@@ -46,7 +48,33 @@ impl StorageHandler for SubPathHandler {
         storage.options = vec!["bind".to_string()];
         let path = common_storage_handler(ctx.logger, &storage)?;
 
-        new_device(path)
+        Ok(Arc::new(SubPath { path }))
+    }
+}
+
+#[derive(Debug)]
+struct SubPath {
+    path: String,
+}
+
+impl StorageDevice for SubPath {
+    fn path(&self) -> Option<&str> {
+        Some(&self.path)
+    }
+
+    /// Nothing here may look at what is mounted: the volume can be an export
+    /// whose server is gone, which would hold up the agent for good.
+    fn cleanup(&self) -> Result<()> {
+        match umount2(
+            self.path.as_str(),
+            MntFlags::MNT_DETACH | MntFlags::UMOUNT_NOFOLLOW,
+        ) {
+            // Not mounted, or not there.
+            Err(Errno::EINVAL) | Err(Errno::ENOENT) => {}
+            result => result.with_context(|| format!("unmount {}", self.path))?,
+        }
+        let _ = fs::remove_dir(&self.path);
+        Ok(())
     }
 }
 
@@ -91,6 +119,8 @@ fn sub_path_of(driver_options: &[String]) -> Result<&str> {
 mod tests {
     use super::*;
     use std::os::unix::fs::{symlink, MetadataExt};
+    use tempfile::tempdir;
+    use test_utils::skip_if_not_root;
 
     fn volume() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
@@ -109,6 +139,32 @@ mod tests {
         assert_eq!(sub_path_of(&options("a/b")).unwrap(), "a/b");
         assert_eq!(sub_path_of(&options("day=1/x=")).unwrap(), "day=1/x=");
         assert!(sub_path_of(&["other=a".to_string()]).is_err());
+    }
+
+    #[test]
+    fn test_cleanup_leaves_the_volume() {
+        skip_if_not_root!();
+        let (volume, at) = (volume(), tempdir().unwrap());
+        fs::write(volume.path().join("kept"), "x").unwrap();
+        let path = at.path().join("mount");
+        fs::create_dir(&path).unwrap();
+        nix::mount::mount(
+            Some(volume.path()),
+            &path,
+            None::<&str>,
+            nix::mount::MsFlags::MS_BIND,
+            None::<&str>,
+        )
+        .unwrap();
+        // Busy, as when its server does not answer.
+        let _open = fs::File::open(path.join("kept")).unwrap();
+        let device = SubPath {
+            path: path.display().to_string(),
+        };
+        device.cleanup().unwrap();
+        assert!(!path.exists());
+        assert!(volume.path().join("kept").exists());
+        device.cleanup().unwrap();
     }
 
     #[test]

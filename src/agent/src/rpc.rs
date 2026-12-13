@@ -87,7 +87,10 @@ use crate::passfd_io;
 use crate::pci;
 use crate::random;
 use crate::sandbox::{Sandbox, SandboxError};
-use crate::storage::{add_storages, grow_filesystem, update_ephemeral_mounts, STORAGE_HANDLERS};
+use crate::storage::{
+    add_storages, grow_filesystem, unmount_exports, update_ephemeral_mounts, STORAGE_HANDLERS,
+};
+use crate::storage_network::{is_storage_interface, split_routes, StorageNetwork};
 use crate::util;
 use crate::version::{AGENT_VERSION, API_VERSION};
 use crate::AGENT_CONFIG;
@@ -1314,6 +1317,20 @@ impl agent_ttrpc::AgentService for AgentService {
             }
         }
 
+        let sandbox = &mut *sandbox;
+        if is_storage_interface(&interface.name) {
+            if sandbox.storage_network.is_none() {
+                sandbox.storage_network = Some(StorageNetwork::new().await.map_ttrpc_err(same)?);
+            }
+            if let Some(network) = sandbox.storage_network.as_mut() {
+                network
+                    .adopt_interface(&sandbox.rtnl, &interface)
+                    .await
+                    .map_ttrpc_err(|e| format!("update interface: {e:?}"))?;
+            }
+            return Ok(interface);
+        }
+
         sandbox
             .rtnl
             .update_interface(&interface)
@@ -1338,6 +1355,14 @@ impl agent_ttrpc::AgentService for AgentService {
             .map_ttrpc_err(ttrpc::Code::INVALID_ARGUMENT, "empty update routes request")?;
 
         let mut sandbox = self.sandbox.lock().await;
+
+        let (new_routes, storage_routes) = split_routes(new_routes);
+        if let Some(network) = sandbox.storage_network.as_mut() {
+            network
+                .update_routes(storage_routes)
+                .await
+                .map_ttrpc_err(|e| format!("Failed to update storage routes: {e:?}"))?;
+        }
 
         sandbox
             .rtnl
@@ -1618,7 +1643,11 @@ impl agent_ttrpc::AgentService for AgentService {
 
         let mut sandbox = self.sandbox.lock().await;
         // destroy all containers, clean up, notify agent to exit etc.
-        sandbox.destroy().await.map_ttrpc_err(same)?;
+        let destroyed = sandbox.destroy().await;
+        if let Some(network) = sandbox.storage_network.as_mut() {
+            unmount_exports(&sl(), network).await;
+        }
+        destroyed.map_ttrpc_err(same)?;
         // Close get_oom_event connection,
         // otherwise it will block the shutdown of ttrpc.
         drop(sandbox.event_tx.take());

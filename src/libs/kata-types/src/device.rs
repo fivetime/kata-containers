@@ -31,6 +31,8 @@ pub const DRIVER_VFIO_AP_COLD_TYPE: &str = "vfio-ap-cold";
 pub const DRIVER_EPHEMERAL_TYPE: &str = "ephemeral";
 /// DRIVER_VOLUME_SUB_PATH_TYPE is the driver for a directory or file inside another volume.
 pub const DRIVER_VOLUME_SUB_PATH_TYPE: &str = "volume-sub-path";
+/// DRIVER_NFS_TYPE is the driver for an NFS export the guest mounts itself.
+pub const DRIVER_NFS_TYPE: &str = "nfs";
 /// DRIVER_LOCAL_TYPE is the driver for local volume.
 pub const DRIVER_LOCAL_TYPE: &str = "local";
 /// DRIVER_OVERLAYFS_TYPE is the driver for overlayfs volume.

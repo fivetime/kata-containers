@@ -45,6 +45,7 @@ use crate::netlink::Handle;
 use crate::network::Network;
 use crate::pci;
 use crate::storage::StorageDeviceGeneric;
+use crate::storage_network::StorageNetwork;
 use crate::uevent::{Uevent, UeventMatcher};
 use crate::watcher::BindWatcher;
 
@@ -132,6 +133,8 @@ pub struct Sandbox {
     pub no_pivot_root: bool,
     pub sender: Option<tokio::sync::oneshot::Sender<i32>>,
     pub rtnl: Handle,
+    /// There once the pod has an interface for it.
+    pub storage_network: Option<StorageNetwork>,
     pub hooks: Option<Hooks>,
     pub event_rx: Arc<Mutex<Receiver<String>>>,
     pub event_tx: Option<Sender<String>>,
@@ -167,6 +170,7 @@ impl Sandbox {
             no_pivot_root: fs_type.eq(TYPE_ROOTFS),
             sender: None,
             rtnl: Handle::new()?,
+            storage_network: None,
             hooks: None,
             event_rx,
             event_tx: Some(tx),
