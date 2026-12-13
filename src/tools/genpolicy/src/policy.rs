@@ -477,6 +477,24 @@ pub struct ClusterConfig {
     /// (e.g. "nsdelegate", "memory_recursiveprot" on newer kernels).
     #[serde(default)]
     pub cgroup_mount_extras_allowed: Vec<String>,
+
+    /// Runtime API used to create the pod sandbox. The generated policy only
+    /// allows the requests and mount sources of that API. There is no default,
+    /// and no value allowing both: a policy states which API its pods use.
+    #[serde(skip_serializing)]
+    pub runtime_api: RuntimeApi,
+}
+
+/// How the runtime creates the pod sandbox.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RuntimeApi {
+    /// Task API (containerd podsandbox, CRI-O): a pause container is
+    /// created and system files are shared from the host.
+    Task,
+    /// Sandbox API (containerd shim sandboxer): no pause container, and
+    /// system files are written by the agent in the guest.
+    Sandbox,
 }
 
 /// Describes patterns for supported VFIO devices.
@@ -504,6 +522,11 @@ pub struct Devices {
 pub struct SandboxData {
     /// Expected value of the CreateSandboxRequest storages field.
     pub storages: Vec<agent::Storage>,
+
+    /// Anchored regex of the CreateSandboxRequest hostname field, derived
+    /// from each pod spec.
+    #[serde(default)]
+    pub hostname: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -531,6 +554,18 @@ enum K8sEnvFromSource {
 }
 
 impl AgentPolicy {
+    pub(crate) fn exit_if_invalid_pod_security_context(resource: &dyn yaml::K8sResource) {
+        // Kubernetes passes Pod-level UID and GID directly to the sandbox. CRI requires a sandbox
+        // UID when a GID is set, so the runtime must reject this before consulting the pause image.
+        if resource
+            .get_pod_security_context()
+            .is_some_and(|context| context.runAsGroup.is_some() && context.runAsUser.is_none())
+        {
+            eprintln!("ERROR: pod securityContext.runAsGroup requires securityContext.runAsUser.");
+            exit(1);
+        }
+    }
+
     pub async fn from_files(config: &utils::Config) -> Result<AgentPolicy> {
         let mut config_maps = Vec::new();
         let mut secrets = Vec::new();
@@ -559,6 +594,7 @@ impl AgentPolicy {
                     }
                 }
 
+                Self::exit_if_invalid_pod_security_context(&*resource);
                 resource.init(config, &doc_mapping, silent).await;
 
                 // ConfigMap and Secret documents contain additional input for policy generation.
@@ -633,17 +669,27 @@ impl AgentPolicy {
     pub fn generate_initdata_anno(&self, resource: &dyn yaml::K8sResource) -> String {
         let yaml_containers = resource.get_containers();
         let mut policy_containers = Vec::new();
+        let settings = &self.config.settings;
+        // k8s_resource_init() only adds a pause container for the Task API.
+        let has_pause = settings.cluster_config.runtime_api == RuntimeApi::Task;
 
         for (i, yaml_container) in yaml_containers.iter().enumerate() {
             debug!("generate_initdata_anno: ========================= Container {i}");
-            policy_containers.push(self.get_container_policy(resource, yaml_container, i == 0));
+            policy_containers.push(self.get_container_policy(
+                resource,
+                yaml_container,
+                has_pause && i == 0,
+            ));
         }
+
+        let mut sandbox = settings.sandbox.clone();
+        sandbox.hostname = resource.get_sandbox_hostname(&settings.common.dns_label);
 
         let policy_data = policy::PolicyData {
             containers: policy_containers,
-            request_defaults: self.config.settings.request_defaults.clone(),
-            common: self.config.settings.common.clone(),
-            sandbox: self.config.settings.sandbox.clone(),
+            request_defaults: settings.request_defaults.clone(),
+            common: settings.common.clone(),
+            sandbox,
             devices: self.config.settings.devices.clone(),
             cluster_config: self.config.settings.cluster_config.clone(),
         };
@@ -1044,7 +1090,7 @@ impl AgentPolicy {
         );
 
         ///////////////////////////////////////////////////////////////////////////////////////
-        // Resource-level settings from user's YAML - e.g., pod-level or deployment-level.
+        // First, apply pod-level UID and GID values.
         let mut must_check_passwd = false;
         resource.get_process_fields(&mut process, &mut must_check_passwd, is_pause_container);
         debug!(
@@ -1082,6 +1128,19 @@ impl AgentPolicy {
             );
         }
 
+        ///////////////////////////////////////////////////////////////////////////////////////
+        // Next, apply container-level UID and GID overrides.
+        let pod_run_as_group_is_set = resource
+            .get_pod_security_context()
+            .is_some_and(|context| context.runAsGroup.is_some());
+        yaml_container.get_process_fields(&mut process, pod_run_as_group_is_set);
+        debug!(
+            "get_container_process: after yaml_container.get_process_fields: User = {:?}",
+            process.User
+        );
+
+        // Finally, apply pod-level fsGroup and supplementalGroups after container-level ID
+        // overrides.
         apply_pod_groups_to_process(
             &mut process,
             resource.get_pod_security_context(),
@@ -1090,14 +1149,6 @@ impl AgentPolicy {
         );
         debug!(
             "get_container_process: after apply_pod_fs_group_and_supplemental_groups: User = {:?}",
-            process.User
-        );
-
-        ///////////////////////////////////////////////////////////////////////////////////////
-        // Container-level settings from user's YAML.
-        yaml_container.get_process_fields(&mut process);
-        debug!(
-            "get_container_process: after yaml_container.get_process_fields: User = {:?}",
             process.User
         );
 

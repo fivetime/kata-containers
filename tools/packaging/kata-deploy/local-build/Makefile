@@ -29,6 +29,7 @@ BASE_TARBALLS = serial-targets \
 	stratovirt-tarball \
 	shim-v2-go-tarball \
 	shim-v2-rust-tarball \
+	td-shim-tarball \
 	virtiofsd-tarball
 BASE_SERIAL_TARBALLS = openvmm-tarball \
 	rootfs-image-tarball \
@@ -100,7 +101,18 @@ PUBLISH_COMPONENT_TARBALLS = \
 	kata-deploy-binary-tarball \
 	nydus-snapshotter-for-coco-guest-pull-tarball
 
+ifneq ($(filter $(ARCH),x86_64 aarch64),)
+NVGPU_VMM_TARBALLS = ovmf-tarball qemu-no-shared-fs-tarball qemu-tarball
+NVGPU_ROOTFS_TARBALLS = \
+	rootfs-image-nvidia-gpu-tarball \
+	rootfs-image-nvidia-tarball \
+	rootfs-image-nvidia-gpu-extension-tarball \
+	rootfs-image-coco-extension-tarball
+
 ifeq ($(ARCH), x86_64)
+NVGPU_VMM_TARBALLS += ovmf-sev-tarball ovmf-tdx-tarball qemu-snp-experimental-tarball qemu-tdx-experimental-tarball
+NVGPU_ROOTFS_TARBALLS += rootfs-image-nvidia-gpu-confidential-tarball
+endif
 
 NVGPU_BASE_TARBALLS = \
 	agent-tarball \
@@ -109,31 +121,11 @@ NVGPU_BASE_TARBALLS = \
 	$(PUBLISH_COMPONENT_TARBALLS) \
 	kata-ctl-tarball \
 	kernel-nvidia-gpu-tarball \
-	ovmf-sev-tarball \
-	ovmf-tdx-tarball \
-	ovmf-tarball \
 	pause-image-tarball \
-	qemu-no-shared-fs-tarball \
-	qemu-snp-experimental-tarball \
-	qemu-tdx-experimental-tarball \
-	qemu-tarball \
 	virtiofsd-tarball \
+	$(NVGPU_VMM_TARBALLS) \
 	serial-targets
-else ifeq ($(ARCH), aarch64)
-NVGPU_BASE_TARBALLS = \
-	agent-tarball \
-	busybox-tarball \
-	coco-guest-components-tarball \
-	$(PUBLISH_COMPONENT_TARBALLS) \
-	kata-ctl-tarball \
-	kernel-nvidia-gpu-tarball \
-	ovmf-tarball \
-	pause-image-tarball \
-	qemu-no-shared-fs-tarball \
-	qemu-tarball \
-	virtiofsd-tarball \
-	serial-targets
-endif
+
 # Include kata-deploy static payload tarballs so `make kata-deploy-publish`
 # can consume a single nvgpu bundle without rebuilding extra components.
 NVGPU_FINAL_TARBALL_INPUTS = \
@@ -141,29 +133,16 @@ NVGPU_FINAL_TARBALL_INPUTS = \
 	kata-deploy-static-nydus-snapshotter-for-coco-guest-pull.tar.zst \
 	kata-static-kata-ctl.tar.zst \
 	kata-static-kernel-nvidia-gpu.tar.zst \
-	kata-static-ovmf-sev.tar.zst \
-	kata-static-ovmf-tdx.tar.zst \
-	kata-static-ovmf.tar.zst \
 	kata-static-pause-image.tar.zst \
-	kata-static-qemu-no-shared-fs.tar.zst \
-	kata-static-qemu-snp-experimental.tar.zst \
-	kata-static-qemu-tdx-experimental.tar.zst \
-	kata-static-qemu.tar.zst \
 	kata-static-virtiofsd.tar.zst \
-	kata-static-rootfs-image-nvidia-gpu.tar.zst \
-	kata-static-rootfs-image-nvidia-gpu-confidential.tar.zst \
-	kata-static-rootfs-image-nvidia.tar.zst \
-	kata-static-rootfs-image-nvidia-gpu-extension.tar.zst \
-	kata-static-rootfs-image-coco-extension.tar.zst \
+	$(patsubst %-tarball,kata-static-%.tar.zst,$(NVGPU_VMM_TARBALLS) $(NVGPU_ROOTFS_TARBALLS)) \
 	kata-static-shim-v2-go.tar.zst \
 	kata-static-shim-v2-rust.tar.zst
 
-
-ifneq ($(NVGPU_BASE_TARBALLS),)
 nvgpu-tarball:
 	MEASURED_ROOTFS=yes ${MAKE} -f $(MK_PATH) kata-tarball \
 		BASE_TARBALLS="$(NVGPU_BASE_TARBALLS)" \
-		BASE_SERIAL_TARBALLS="rootfs-image-nvidia-gpu-tarball rootfs-image-nvidia-gpu-confidential-tarball rootfs-image-nvidia-tarball rootfs-image-nvidia-gpu-extension-tarball rootfs-image-coco-extension-tarball" \
+		BASE_SERIAL_TARBALLS="$(NVGPU_ROOTFS_TARBALLS)" \
 		FINAL_TARBALL_INPUTS="$(NVGPU_FINAL_TARBALL_INPUTS)" \
 		FINAL_TARBALL_MERGE_MODE=passthrough \
 		DEPS=
@@ -190,16 +169,20 @@ KATA_STATIC_FINAL_TARBALL_INPUTS := $(shell $(MK_DIR)/kata-release-tarball-input
 KATA_GO_STATIC_FINAL_TARBALL_INPUTS := $(shell $(MK_DIR)/kata-release-tarball-inputs.sh kata-go-static $(ARCH) | tr '\n' ' ')
 endif
 
+# PREBUILT_ONLY=yes merges the installed prebuilt artifacts without building components.
+# The merge fails if a required tarball is missing.
+BUILD_PREREQS := $(if $(filter yes,$(PREBUILT_ONLY)),,all-parallel)
+
 ifneq ($(KATA_STATIC_FINAL_TARBALL_INPUTS),)
 kata-tarball: FINAL_TARBALL_INPUTS=$(KATA_STATIC_FINAL_TARBALL_INPUTS)
 kata-tarball: FINAL_TARBALL_NAME=kata-static.tar.zst
-kata-tarball: | all-parallel
+kata-tarball: | $(BUILD_PREREQS)
 	$(MAKE) -f $(MK_PATH) merge-builds \
 		FINAL_TARBALL_NAME="$(FINAL_TARBALL_NAME)" \
 		FINAL_TARBALL_INPUTS="$(FINAL_TARBALL_INPUTS)" \
 		FINAL_TARBALL_MERGE_MODE="$(FINAL_TARBALL_MERGE_MODE)"
 else
-kata-tarball: | all-parallel merge-builds
+kata-tarball: | $(BUILD_PREREQS) merge-builds
 endif
 
 ifneq ($(KATA_GO_STATIC_FINAL_TARBALL_INPUTS),)
@@ -239,7 +222,17 @@ FINAL_TARBALL_NAME ?= kata-static.tar.zst
 %-tarball-build:
 	$(call BUILD,$*)
 
-agent-tarball: copy-scripts-for-the-agent-build
+ifneq ($(filter $(ARCH),x86_64 aarch64),)
+kata-static-substrate-tarball: rootfs-image-substrate-tarball kernel-tarball
+	$(MAKE) -f $(MK_PATH) merge-builds \
+		FINAL_TARBALL_NAME=kata-static-substrate.tar.zst \
+		FINAL_TARBALL_INPUTS="$(shell $(MK_DIR)/kata-release-tarball-inputs.sh kata-static-substrate $(ARCH) | tr '\n' ' ')"
+else
+kata-static-substrate-tarball:
+	@echo "kata-static-substrate-tarball: unsupported on $(ARCH)"; exit 1
+endif
+
+agent-tarball agent-substrate-tarball: copy-scripts-for-the-agent-build
 	${MAKE} $@-build
 
 agent-ctl-tarball: copy-scripts-for-the-tools-build
@@ -333,6 +326,9 @@ boot-image-se-runtime-rs-tarball: $(DEPS)
 stratovirt-tarball:
 	${MAKE} $@-build
 
+td-shim-tarball:
+	${MAKE} $@-build
+
 DEPS := agent-tarball
 rootfs-image-tarball: $(DEPS)
 	${MAKE} $@-build
@@ -376,6 +372,10 @@ DEPS := agent-tarball busybox-tarball kernel-nvidia-gpu-tarball
 rootfs-image-nvidia-tarball: $(DEPS)
 	${MAKE} $@-build
 
+DEPS := agent-substrate-tarball
+rootfs-image-substrate-tarball: $(DEPS)
+	${MAKE} $@-build
+
 # The gpu extension is assembled directly from the package-installed rootfs and
 # ships neither the agent nor NVRC/busybox; it only needs the Kata NVIDIA modules.
 DEPS := kernel-nvidia-gpu-tarball
@@ -404,7 +404,7 @@ FINAL_TARBALL_MERGE_MODE ?= merge
 
 merge-builds:
 	$(MK_DIR)/kata-deploy-merge-builds.sh \
-		build \
+		"$(if $(filter yes,$(PREBUILT_ONLY)),$(MK_DIR)/build,build)" \
 		"$(MK_DIR)/../../../../versions.yaml" \
 		"$(FINAL_TARBALL_NAME)" \
 		"$(FINAL_TARBALL_INPUTS)" \

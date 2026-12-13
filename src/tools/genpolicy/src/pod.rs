@@ -82,6 +82,15 @@ pub struct PodSpec {
     hostname: Option<String>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
+    hostnameOverride: Option<String>,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subdomain: Option<String>,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    setHostnameAsFQDN: Option<bool>,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub hostNetwork: Option<bool>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -692,6 +701,92 @@ struct TopologySpreadConstraint {
     nodeTaintsPolicy: Option<String>,
 }
 
+// Same truncation as kubelet's truncatePodHostnameIfNeeded().
+fn truncate_pod_hostname(hostname: &str) -> &str {
+    const HOSTNAME_MAX_LEN: usize = 63;
+    match hostname.get(..HOSTNAME_MAX_LEN) {
+        Some(truncated) if hostname.len() > HOSTNAME_MAX_LEN => {
+            truncated.trim_end_matches(['-', '.'])
+        }
+        _ => hostname,
+    }
+}
+
+const DNS_LABEL_REGEX: &str = "[a-z0-9](?:[a-z0-9-]*[a-z0-9])?";
+
+/// The pod name as a regex, the way kubelet turns it into a host name.
+pub fn pod_name_hostname(name: &str) -> String {
+    regex::escape(truncate_pod_hostname(name))
+}
+
+impl PodSpec {
+    /// Anchored regex of the host name kubelet sends for this pod in the CRI
+    /// sandbox config, which the runtime forwards in CreateSandboxRequest.
+    /// `pod_name` is an unanchored regex of the pod name, and `any_name` the
+    /// syntax accepted for the parts a manifest does not tell.
+    pub fn sandbox_hostname(
+        &self,
+        pod_name: Option<String>,
+        namespace: Option<&str>,
+        any_name: &str,
+    ) -> String {
+        // Either may have alternatives of its own, which must stay inside
+        // the anchors added here.
+        let any_name = format!("(?:{any_name})");
+
+        // Kubelet sends no hostname for a host network pod, and the runtime
+        // may send the one of the node. The rest of the policy is generated
+        // for such pods, so this does not get in their way either.
+        if self.hostNetwork == Some(true) {
+            return format!("^{any_name}?$");
+        }
+
+        if let Some(hostname) = &self.hostnameOverride {
+            return format!("^{}$", pod_name_hostname(hostname));
+        }
+
+        let hostname = self
+            .hostname
+            .as_deref()
+            .filter(|h| !h.is_empty())
+            .map(pod_name_hostname)
+            .or(pod_name.map(|name| format!("(?:{name})")))
+            .unwrap_or_else(|| any_name.clone());
+
+        match self.subdomain.as_deref().filter(|s| !s.is_empty()) {
+            Some(subdomain) if self.setHostnameAsFQDN == Some(true) => {
+                // <hostname>.<subdomain>.<namespace>.svc.<cluster domain>,
+                // where kubelet appends nothing when it has no cluster domain.
+                let namespace = namespace
+                    .filter(|n| !n.is_empty())
+                    .map_or_else(|| DNS_LABEL_REGEX.to_string(), regex::escape);
+                format!(
+                    "^{hostname}\\.{}\\.{namespace}\\.svc\\.{any_name}?$",
+                    regex::escape(subdomain)
+                )
+            }
+            _ => format!("^{hostname}$"),
+        }
+    }
+
+    /// The StatefulSet controller sets the hostname of its pods to their
+    /// name and the subdomain to its service, whatever the template has.
+    pub fn stateful_set_pod(&self, service_name: &str) -> PodSpec {
+        let mut spec = self.clone();
+        spec.hostname = None;
+        spec.subdomain = Some(service_name.to_string());
+        spec
+    }
+
+    /// The Job controller sets the hostname of the pods of an Indexed Job,
+    /// whatever the template has.
+    pub fn indexed_job_pod(&self) -> PodSpec {
+        let mut spec = self.clone();
+        spec.hostname = None;
+        spec
+    }
+}
+
 impl Container {
     pub async fn init(&mut self, config: &Config) {
         // Load container image properties from the registry.
@@ -1060,6 +1155,21 @@ impl yaml::K8sResource for Pod {
         &self.spec.containers
     }
 
+    fn get_pod_spec(&self) -> &PodSpec {
+        &self.spec
+    }
+
+    // The name of a Pod is known exactly, unlike the names a controller
+    // generates, so it can be truncated the way kubelet does.
+    fn get_sandbox_hostname(&self, any_name: &str) -> String {
+        let pod_name = match &self.metadata.name {
+            Some(name) => Some(pod_name_hostname(name)),
+            None => yaml::name_regex_from_meta(&self.metadata),
+        };
+        self.spec
+            .sandbox_hostname(pod_name, self.get_namespace().as_deref(), any_name)
+    }
+
     fn get_annotations(&self) -> &Option<BTreeMap<String, String>> {
         &self.metadata.annotations
     }
@@ -1158,7 +1268,11 @@ impl Container {
         compress_default_capabilities(capabilities, defaults);
     }
 
-    pub fn get_process_fields(&self, process: &mut policy::KataProcess) {
+    pub fn get_process_fields(
+        &self,
+        process: &mut policy::KataProcess,
+        pod_run_as_group_is_set: bool,
+    ) {
         debug!(
             "get_process_fields: container image = {:?}",
             self.registry.image
@@ -1172,35 +1286,36 @@ impl Container {
 
                 let new_uid = uid.try_into().unwrap();
                 process.User.UID = new_uid;
-                // Changing the UID can break the GID mapping
-                // if a /etc/passwd file is present.
-                // The proper GID is determined, in order of preference:
-                // 1. the securityContext runAsGroup field (applied last in code)
-                // 2. lacking an explicit runAsGroup, /etc/passwd (get_gid_from_passwd_uid)
-                // 3. fall back to pod-level GID if there is one (unwrap_or)
+                // The GID is determined, in order of preference:
+                // 1. the container securityContext runAsGroup field, if set (applied below)
+                // 2. the pod securityContext runAsGroup field, if set (already applied to process)
+                // 3. if neither runAsGroup field is set, resolve the UID's primary GID
+                //    from /etc/passwd (get_gid_from_passwd_uid)
+                // 4. if that lookup fails, retain the existing image/default GID
                 //
-                // This behavior comes from the containerd runtime implementation:
-                // WithUser https://github.com/containerd/containerd/blob/main/pkg/oci/spec_opts.go#L592
-                let new_gid = match self.registry.get_gid_from_passwd_uid(new_uid) {
-                    Ok(gid) => gid,
-                    Err(e) => {
-                        debug!(
-                            "get_process_fields: no GID for UID = {new_uid} in container image, error {e}"
-                        );
-                        process.User.GID
-                    }
-                };
-                process.User.GID = new_gid;
-                debug!(
-                    "get_process_fields: set GID = {new_gid}, User = {:?}",
-                    process.User
-                );
-
-                process.User.AdditionalGids.insert(new_gid);
-                debug!(
-                    "get_process_fields: inserted GID = {new_gid} into AdditionalGids, User = {:?}",
-                    process.User
-                );
+                // This logic aims to model the Kubernetes/containerd identity-resolution
+                // path. Related containerd logic is in WithUser and WithUserID in
+                // pkg/oci/spec_opts.go. Because genpolicy reconstructs the expected OCI
+                // process independently, a mismatch can prevent policy generation or make
+                // the generated policy reject a valid runtime request.
+                // Comprehensive test coverage of pod-, container-, and image-derived
+                // UID/GID combinations is therefore essential.
+                if context.runAsGroup.is_none() && !pod_run_as_group_is_set {
+                    let new_gid = match self.registry.get_gid_from_passwd_uid(new_uid) {
+                        Ok(gid) => gid,
+                        Err(e) => {
+                            debug!(
+                                "get_process_fields: no GID for UID = {new_uid} in container image, error {e}"
+                            );
+                            process.User.GID
+                        }
+                    };
+                    process.User.GID = new_gid;
+                    debug!(
+                        "get_process_fields: set GID = {new_gid}, User = {:?}",
+                        process.User
+                    );
+                }
             }
 
             if let Some(gid) = context.runAsGroup {
@@ -1208,10 +1323,18 @@ impl Container {
 
                 let new_gid = gid.try_into().unwrap();
                 process.User.GID = new_gid;
+            }
 
-                process.User.AdditionalGids.insert(new_gid);
+            if context.runAsUser.is_some() || context.runAsGroup.is_some() {
+                // Container-level runAsUser and runAsGroup override the corresponding UID/GID
+                // values selected from image and pod settings. When either field is specified,
+                // reset AdditionalGids to the effective primary GID. The /etc/group memberships
+                // for the effective UID are added below; policy.rs applies pod fsGroup and
+                // supplementalGroups afterward.
+                process.User.AdditionalGids.clear();
+                process.User.AdditionalGids.insert(process.User.GID);
                 debug!(
-                    "get_process_fields: inserted GID = {new_gid} into AdditionalGids, User = {:?}",
+                    "get_process_fields: reset AdditionalGids to the final primary GID, User = {:?}",
                     process.User
                 );
             }
@@ -1329,6 +1452,119 @@ fn sum_limits_by_keys(limits: &BTreeMap<String, String>, keys: &[String]) -> Opt
 mod tests {
     use super::*;
 
+    #[test]
+    fn container_group_override_replaces_inherited_groups() {
+        for (context, expected_uid, expected_gid, expected_groups) in [
+            // Override UID and GID: discard inherited GID 0, use container GID 2000, and add
+            // image group 123 for UID 65534.
+            (
+                "runAsUser: 65534\nrunAsGroup: 2000",
+                65534,
+                2000,
+                vec![123, 2000],
+            ),
+            // Override GID: retain UID 0, discard inherited GID 0, and use container GID 2000.
+            // UID 0 has no supplementary image memberships.
+            ("runAsGroup: 2000", 0, 2000, vec![2000]),
+            // Override UID and GID using a UID without a primary-GID mapping or supplementary
+            // image memberships; explicit GID 2000 is the only resulting group.
+            ("runAsUser: 9999\nrunAsGroup: 2000", 9999, 2000, vec![2000]),
+        ] {
+            let mut container = Container {
+                securityContext: Some(serde_yaml::from_str(context).unwrap()),
+                ..Default::default()
+            };
+            container.registry.passwd =
+                "root:x:0:0::/:/bin/sh\nnobody:x:65534:1000::/:/bin/sh\n".into();
+            container.registry.group = "shared:x:123:nobody\n".into();
+            let mut process = policy::KataProcess::default();
+            process.User.AdditionalGids.insert(0);
+
+            container.get_process_fields(&mut process, false);
+
+            assert_eq!(process.User.UID, expected_uid, "{context}");
+            assert_eq!(process.User.GID, expected_gid, "{context}");
+            assert_eq!(
+                process
+                    .User
+                    .AdditionalGids
+                    .iter()
+                    .copied()
+                    .collect::<Vec<_>>(),
+                expected_groups,
+                "{context}"
+            );
+        }
+    }
+
+    #[test]
+    fn container_user_override_resolves_primary_and_additional_groups() {
+        struct TestCase {
+            name: &'static str,
+            initial_gid: u32,
+            pod_run_as_group_is_set: bool,
+            passwd: &'static str,
+            group: &'static str,
+            expected_gid: u32,
+            expected_groups: &'static [u32],
+        }
+
+        let cases = [
+            // Override UID: /etc/passwd maps UID 65534 to primary GID 1000, and /etc/group adds
+            // image group 123.
+            TestCase {
+                name: "image_primary_group_used_without_pod_group",
+                initial_gid: 0,
+                pod_run_as_group_is_set: false,
+                passwd: "root:x:0:0::/:/bin/sh\nnobody:x:65534:1000::/:/bin/sh\n",
+                group: "shared:x:123:nobody\n",
+                expected_gid: 1000,
+                expected_groups: &[123, 1000],
+            },
+            TestCase {
+                name: "pod_primary_group_preserved",
+                initial_gid: 1234,
+                pod_run_as_group_is_set: true,
+                passwd: "root:x:0:0::/:/bin/sh\ntestuser:x:65534:65534::/:/bin/sh\n",
+                group: "testuser:x:65534:\nextra:x:50000:testuser\n",
+                expected_gid: 1234,
+                expected_groups: &[1234, 50000],
+            },
+        ];
+
+        for case in cases {
+            let mut container = Container {
+                securityContext: Some(serde_yaml::from_str("runAsUser: 65534").unwrap()),
+                ..Default::default()
+            };
+            container.registry.passwd = case.passwd.into();
+            container.registry.group = case.group.into();
+
+            let mut process = policy::KataProcess::default();
+            process.User.GID = case.initial_gid;
+            process.User.AdditionalGids.insert(case.initial_gid);
+
+            container.get_process_fields(&mut process, case.pod_run_as_group_is_set);
+
+            let actual = (
+                process.User.UID,
+                process.User.GID,
+                process
+                    .User
+                    .AdditionalGids
+                    .iter()
+                    .copied()
+                    .collect::<Vec<_>>(),
+            );
+            assert_eq!(
+                actual,
+                (65534, case.expected_gid, case.expected_groups.to_vec()),
+                "{}: (UID, GID, AdditionalGids)",
+                case.name
+            );
+        }
+    }
+
     fn make_limits(entries: &[(&str, &str)]) -> BTreeMap<String, String> {
         entries
             .iter()
@@ -1411,5 +1647,114 @@ mod tests {
 
         assert!(emitted.contains("port: 8080"), "{emitted}");
         assert!(!emitted.contains("\"8080\""), "{emitted}");
+    }
+
+    fn sandbox_hostname(spec: serde_json::Value, pod_name: Option<&str>) -> String {
+        let mut spec = spec;
+        spec["containers"] = serde_json::json!([]);
+        serde_json::from_value::<PodSpec>(spec)
+            .unwrap()
+            .sandbox_hostname(pod_name.map(str::to_string), None, "[a-z]+")
+    }
+
+    #[test]
+    fn sandbox_hostname_defaults_to_the_pod_name() {
+        let hostname = sandbox_hostname(serde_json::json!({}), Some("web-[0-9]+"));
+        assert_eq!(hostname, "^(?:web-[0-9]+)$");
+
+        let hostname = sandbox_hostname(serde_json::json!({}), None);
+        assert_eq!(hostname, "^(?:[a-z]+)$");
+    }
+
+    #[test]
+    fn sandbox_hostname_uses_the_truncated_spec_hostname() {
+        let hostname = sandbox_hostname(serde_json::json!({"hostname": "web.0"}), Some("pod"));
+        assert_eq!(hostname, "^web\\.0$");
+
+        let long = format!("{}-{}", "a".repeat(62), "b".repeat(10));
+        let hostname = sandbox_hostname(serde_json::json!({ "hostname": long }), Some("pod"));
+        assert_eq!(hostname, format!("^{}$", "a".repeat(62)));
+    }
+
+    #[test]
+    fn sandbox_hostname_override_wins() {
+        let hostname = sandbox_hostname(
+            serde_json::json!({
+                "hostname": "web",
+                "hostnameOverride": "override",
+                "subdomain": "svc",
+                "setHostnameAsFQDN": true
+            }),
+            Some("pod"),
+        );
+        assert_eq!(hostname, "^override$");
+    }
+
+    #[test]
+    fn sandbox_hostname_with_host_network_is_not_the_pod_name() {
+        let hostname = sandbox_hostname(
+            serde_json::json!({"hostNetwork": true, "hostname": "web"}),
+            Some("pod"),
+        );
+        assert_eq!(hostname, "^(?:[a-z]+)?$");
+    }
+
+    #[test]
+    fn sandbox_hostname_fqdn_needs_a_subdomain() {
+        let hostname = sandbox_hostname(
+            serde_json::json!({"subdomain": "svc", "setHostnameAsFQDN": true}),
+            Some("pod"),
+        );
+        assert_eq!(
+            hostname,
+            "^(?:pod)\\.svc\\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\\.svc\\.(?:[a-z]+)?$"
+        );
+
+        for spec in [
+            serde_json::json!({ "setHostnameAsFQDN": true }),
+            serde_json::json!({ "subdomain": "svc" }),
+        ] {
+            assert_eq!(sandbox_hostname(spec, Some("pod")), "^(?:pod)$");
+        }
+    }
+
+    #[test]
+    fn sandbox_hostname_fqdn_names_the_namespace() {
+        let mut spec = serde_json::json!({
+            "hostname": "web",
+            "subdomain": "db",
+            "setHostnameAsFQDN": true
+        });
+        spec["containers"] = serde_json::json!([]);
+        let hostname = serde_json::from_value::<PodSpec>(spec)
+            .unwrap()
+            .sandbox_hostname(Some("pod".to_string()), Some("prod"), "[a-z]+");
+        assert_eq!(hostname, "^web\\.db\\.prod\\.svc\\.(?:[a-z]+)?$");
+    }
+
+    #[test]
+    fn sandbox_hostname_of_an_indexed_job_pod_ignores_the_template() {
+        let mut spec = serde_json::json!({"hostname": "web"});
+        spec["containers"] = serde_json::json!([]);
+        let hostname = serde_json::from_value::<PodSpec>(spec)
+            .unwrap()
+            .indexed_job_pod()
+            .sandbox_hostname(Some("worker-[0-9]+".to_string()), None, "[a-z]+");
+        assert_eq!(hostname, "^(?:worker-[0-9]+)$");
+    }
+
+    #[test]
+    fn sandbox_hostname_of_a_stateful_set_pod_ignores_the_template() {
+        let mut spec = serde_json::json!({
+            "hostname": "web",
+            "subdomain": "ignored",
+            "setHostnameAsFQDN": true
+        });
+        spec["containers"] = serde_json::json!([]);
+        let hostname = serde_json::from_value::<PodSpec>(spec)
+            .unwrap()
+            .stateful_set_pod("svc")
+            .sandbox_hostname(Some("db-[0-9]+".to_string()), Some("prod"), "[a-z]+");
+        assert_eq!(hostname, "^(?:db-[0-9]+)\\.svc\\.prod\\.svc\\.(?:[a-z]+)?$");
     }
 }

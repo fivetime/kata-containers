@@ -18,7 +18,6 @@ import (
 
 	"github.com/BurntSushi/toml"
 	"github.com/kata-containers/kata-containers/src/runtime/pkg/device/config"
-	"github.com/kata-containers/kata-containers/src/runtime/pkg/govmm"
 	govmmQemu "github.com/kata-containers/kata-containers/src/runtime/pkg/govmm/qemu"
 	"github.com/kata-containers/kata-containers/src/runtime/pkg/katautils/katatrace"
 	"github.com/kata-containers/kata-containers/src/runtime/pkg/oci"
@@ -96,6 +95,7 @@ type hypervisor struct {
 	KernelVerityParams             string                    `toml:"kernel_verity_params"`
 	MachineType                    string                    `toml:"machine_type"`
 	QgsPort                        uint32                    `toml:"tdx_quote_generation_service_socket_port"`
+	BlockDeviceReadOnlySlots       *uint32                   `toml:"block_device_read_only_slots"`
 	BlockDeviceDriver              string                    `toml:"block_device_driver"`
 	EntropySource                  string                    `toml:"entropy_source"`
 	SharedFS                       string                    `toml:"shared_fs"`
@@ -308,7 +308,7 @@ func (h hypervisor) rootfsType() (string, error) {
 	p := h.RootfsType
 
 	if p == "" {
-		p = "ext4"
+		p = defaultRootfsType
 	}
 
 	return p, nil
@@ -472,21 +472,21 @@ func getHostCPUs() uint32 {
 	return uint32(cores)
 }
 
-// Current cpu number should not larger than defaultMaxVCPUs()
-func getCurrentCpuNum() uint32 {
+// Current CPU count must not exceed the hypervisor's maximum.
+func getCurrentCpuNum(hypervisorType vc.HypervisorType) uint32 {
 	var cpu uint32
 	h := hypervisor{}
 
 	cpu = getHostCPUs()
-	if cpu > h.defaultMaxVCPUs() {
-		cpu = h.defaultMaxVCPUs()
+	if cpu > h.defaultMaxVCPUs(hypervisorType) {
+		cpu = h.defaultMaxVCPUs(hypervisorType)
 	}
 
 	return cpu
 }
 
-func (h hypervisor) defaultVCPUs() float32 {
-	numCPUs := float32(getCurrentCpuNum())
+func (h hypervisor) defaultVCPUs(hypervisorType vc.HypervisorType) float32 {
+	numCPUs := float32(getCurrentCpuNum(hypervisorType))
 
 	if h.NumVCPUs < 0 || h.NumVCPUs > numCPUs {
 		return numCPUs
@@ -498,9 +498,9 @@ func (h hypervisor) defaultVCPUs() float32 {
 	return h.NumVCPUs
 }
 
-func (h hypervisor) defaultMaxVCPUs() uint32 {
+func (h hypervisor) defaultMaxVCPUs(hypervisorType vc.HypervisorType) uint32 {
 	numcpus := getHostCPUs()
-	maxvcpus := govmm.MaxVCPUs()
+	maxvcpus := vc.MaxVCPUs(hypervisorType)
 	reqVCPUs := h.DefaultMaxVCPUs
 
 	//don't exceed the number of physical CPUs. If a default is not provided, use the
@@ -827,6 +827,13 @@ func (a agent) kernelModules() []string {
 }
 
 func newFirecrackerHypervisorConfig(h hypervisor) (vc.HypervisorConfig, error) {
+	readOnlySlots := uint32(1)
+	if h.BlockDeviceReadOnlySlots != nil {
+		readOnlySlots = *h.BlockDeviceReadOnlySlots
+	}
+	if readOnlySlots >= vc.FirecrackerDiskPoolSize {
+		return vc.HypervisorConfig{}, fmt.Errorf("block_device_read_only_slots must be between 0 and %d, got %d", vc.FirecrackerDiskPoolSize-1, readOnlySlots)
+	}
 	hypervisor, err := h.path()
 	if err != nil {
 		return vc.HypervisorConfig{}, err
@@ -873,39 +880,40 @@ func newFirecrackerHypervisorConfig(h hypervisor) (vc.HypervisorConfig, error) {
 	txRateLimiterMaxRate := h.getTxRateLimiterCfg()
 
 	return vc.HypervisorConfig{
-		HypervisorPath:        hypervisor,
-		HypervisorPathList:    h.HypervisorPathList,
-		JailerPath:            jailer,
-		JailerPathList:        h.JailerPathList,
-		KernelPath:            kernel,
-		InitrdPath:            initrd,
-		ImagePath:             image,
-		RootfsType:            rootfsType,
-		FirmwarePath:          firmware,
-		KernelParams:          vc.DeserializeParams(vc.KernelParamFields(kernelParams)),
-		KernelVerityParams:    h.kernelVerityParams(),
-		NumVCPUsF:             h.defaultVCPUs(),
-		DefaultMaxVCPUs:       h.defaultMaxVCPUs(),
-		MemorySize:            h.defaultMemSz(),
-		MemSlots:              h.defaultMemSlots(),
-		DefaultMaxMemorySize:  h.defaultMaxMemSz(),
-		EntropySource:         h.GetEntropySource(),
-		EntropySourceList:     h.EntropySourceList,
-		DefaultBridges:        h.defaultBridges(),
-		DisableBlockDeviceUse: false, // shared fs is not supported in Firecracker,
-		HugePages:             h.HugePages,
-		Debug:                 h.Debug,
-		DisableNestingChecks:  h.DisableNestingChecks,
-		BlockDeviceDriver:     blockDriver,
-		EnableIOThreads:       h.EnableIOThreads,
-		IndepIOThreads:        h.indepiothreads(),
-		DisableVhostNet:       true, // vhost-net backend is not supported in Firecracker
-		GuestHookPath:         h.guestHookPath(),
-		RxRateLimiterMaxRate:  rxRateLimiterMaxRate,
-		TxRateLimiterMaxRate:  txRateLimiterMaxRate,
-		EnableAnnotations:     h.EnableAnnotations,
-		DisableSeLinux:        h.DisableSeLinux,
-		DisableGuestSeLinux:   true, // Guest SELinux is not supported in Firecracker
+		HypervisorPath:           hypervisor,
+		HypervisorPathList:       h.HypervisorPathList,
+		JailerPath:               jailer,
+		JailerPathList:           h.JailerPathList,
+		KernelPath:               kernel,
+		InitrdPath:               initrd,
+		ImagePath:                image,
+		RootfsType:               rootfsType,
+		FirmwarePath:             firmware,
+		KernelParams:             vc.DeserializeParams(vc.KernelParamFields(kernelParams)),
+		KernelVerityParams:       h.kernelVerityParams(),
+		NumVCPUsF:                h.defaultVCPUs(vc.FirecrackerHypervisor),
+		DefaultMaxVCPUs:          h.defaultMaxVCPUs(vc.FirecrackerHypervisor),
+		MemorySize:               h.defaultMemSz(),
+		MemSlots:                 h.defaultMemSlots(),
+		DefaultMaxMemorySize:     h.defaultMaxMemSz(),
+		EntropySource:            h.GetEntropySource(),
+		EntropySourceList:        h.EntropySourceList,
+		DefaultBridges:           h.defaultBridges(),
+		DisableBlockDeviceUse:    false, // shared fs is not supported in Firecracker,
+		HugePages:                h.HugePages,
+		Debug:                    h.Debug,
+		DisableNestingChecks:     h.DisableNestingChecks,
+		BlockDeviceDriver:        blockDriver,
+		BlockDeviceReadOnlySlots: readOnlySlots,
+		EnableIOThreads:          h.EnableIOThreads,
+		IndepIOThreads:           h.indepiothreads(),
+		DisableVhostNet:          true, // vhost-net backend is not supported in Firecracker
+		GuestHookPath:            h.guestHookPath(),
+		RxRateLimiterMaxRate:     rxRateLimiterMaxRate,
+		TxRateLimiterMaxRate:     txRateLimiterMaxRate,
+		EnableAnnotations:        h.EnableAnnotations,
+		DisableSeLinux:           h.DisableSeLinux,
+		DisableGuestSeLinux:      true, // Guest SELinux is not supported in Firecracker
 		// Firecracker has no shared fs; files are copied into the guest
 		// and must be kept in sync by the file event watcher.
 		SharedFS: config.NoSharedFS,
@@ -1065,8 +1073,8 @@ func newQemuHypervisorConfig(h hypervisor) (vc.HypervisorConfig, error) {
 		KernelVerityParams:            h.kernelVerityParams(),
 		HypervisorMachineType:         machineType,
 		QgsPort:                       h.qgsPort(),
-		NumVCPUsF:                     h.defaultVCPUs(),
-		DefaultMaxVCPUs:               h.defaultMaxVCPUs(),
+		NumVCPUsF:                     h.defaultVCPUs(vc.QemuHypervisor),
+		DefaultMaxVCPUs:               h.defaultMaxVCPUs(vc.QemuHypervisor),
 		MemorySize:                    h.defaultMemSz(),
 		MemSlots:                      h.defaultMemSlots(),
 		MemOffset:                     h.defaultMemOffset(),
@@ -1255,8 +1263,8 @@ func newClhHypervisorConfig(h hypervisor) (vc.HypervisorConfig, error) {
 		KernelParams:                   vc.DeserializeParams(vc.KernelParamFields(kernelParams)),
 		KernelVerityParams:             h.kernelVerityParams(),
 		HypervisorMachineType:          machineType,
-		NumVCPUsF:                      h.defaultVCPUs(),
-		DefaultMaxVCPUs:                h.defaultMaxVCPUs(),
+		NumVCPUsF:                      h.defaultVCPUs(vc.ClhHypervisor),
+		DefaultMaxVCPUs:                h.defaultMaxVCPUs(vc.ClhHypervisor),
 		DisableNestedVirtualization:    h.DisableNestedVirtualization,
 		MemorySize:                     h.defaultMemSz(),
 		MemSlots:                       h.defaultMemSlots(),
@@ -1335,8 +1343,8 @@ func newDragonballHypervisorConfig(h hypervisor) (vc.HypervisorConfig, error) {
 		RootfsType:         rootfsType,
 		KernelParams:       vc.DeserializeParams(vc.KernelParamFields(kernelParams)),
 		KernelVerityParams: h.kernelVerityParams(),
-		NumVCPUsF:          h.defaultVCPUs(),
-		DefaultMaxVCPUs:    h.defaultMaxVCPUs(),
+		NumVCPUsF:          h.defaultVCPUs(vc.DragonballHypervisor),
+		DefaultMaxVCPUs:    h.defaultMaxVCPUs(vc.DragonballHypervisor),
 		MemorySize:         h.defaultMemSz(),
 		MemSlots:           h.defaultMemSlots(),
 		EntropySource:      h.GetEntropySource(),
@@ -1431,8 +1439,8 @@ func newStratovirtHypervisorConfig(h hypervisor) (vc.HypervisorConfig, error) {
 		KernelParams:                  vc.DeserializeParams(strings.Fields(kernelParams)),
 		KernelVerityParams:            h.kernelVerityParams(),
 		HypervisorMachineType:         machineType,
-		NumVCPUsF:                     h.defaultVCPUs(),
-		DefaultMaxVCPUs:               h.defaultMaxVCPUs(),
+		NumVCPUsF:                     h.defaultVCPUs(vc.StratovirtHypervisor),
+		DefaultMaxVCPUs:               h.defaultMaxVCPUs(vc.StratovirtHypervisor),
 		MemorySize:                    h.defaultMemSz(),
 		MemSlots:                      h.defaultMemSlots(),
 		MemOffset:                     h.defaultMemOffset(),

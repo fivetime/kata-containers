@@ -3,12 +3,14 @@
 # Project-Specific Terms
 devkit
 Dragonball
+envd
 genpolicy
 kata
 katacontainers
 libcontainer
 osbuilder
 rootfs
+rootfses
 shimv2
 SPDK
 upcall
@@ -139,6 +141,7 @@ memcg
 nydus
 patchset
 prestart
+sandboxer
 snapshotters
 StratoVirt
 TOCTOU
@@ -146,6 +149,7 @@ unbootable
 userspace
 eBPF
 dwarves
+openvmm
 passthroughfd
 passfd
 sendfd
@@ -166,3 +170,13 @@ Rego
 kcli
 podvm
 eMudhra
+Substrate
+codegen
+libc
+Ziyue
+fdisk
+fsprogs
+ORAS
+chrony
+inotify
+paravirtual

@@ -67,8 +67,8 @@ Host                                          Guest VM
 │  └─────────────────────────┘  │      │    attestation-agent                │
 │                               │      │    confidential-data-hub            │
 │  QEMU                         │      │    api-server-rest                  │
-│    -drive base.img            │      │    ocicrypt_config.json             │
-│    -drive coco.img            │      │    pause_bundle/                    │
+│    -drive base.img            │      │    pause_bundle/                    │
+│    -drive coco.img            │      │                                     │
 │    serial=extension-coco      │      │                                     │
 └───────────────────────────────┘      │  dm-verity protects both the        │
                                        │  base rootfs and the extension.     │
@@ -140,15 +140,25 @@ At VM creation time, for each entry in `guest_extension_images`, the runtime:
    entry renders as a bare `kata.extension.<name>.verity_params` (no `=`), which
    the unit condition and generator both handle.
 
-Both the Go runtime and the Rust runtime-rs implement this logic in their
-respective QEMU hypervisor backends. The extension devices are **cold-plugged** —
-they are present on the QEMU command line at VM start, not hot-plugged later.
+The Go runtime's QEMU backend and the runtime-rs QEMU, Cloud Hypervisor, and
+Dragonball backends implement this logic. The extension devices are
+**cold-plugged** — they are present when the VM starts, not hot-plugged later.
 
-Other hypervisor backends (Cloud Hypervisor, Firecracker) do not implement
-extension cold-plugging yet, but the mechanism is straightforward to add: each
-backend only needs to translate the `GuestExtensionImage` entries into its native
+For runtime-rs QEMU, Cloud Hypervisor, and Dragonball guests that boot a
+virtio-blk rootfs image, a shared helper reads the image's partition table and
+selects the root partition with
+`root=PARTUUID=<partition-1-id> rootwait`. Virtio-blk devices probe asynchronously,
+so attaching the rootfs first does not guarantee that it becomes `/dev/vda`.
+For measured rootfs images, the dm-verity table uses the `PARTUUID` values of both the
+data and hash partitions, with `dm-mod.waitfor` waiting for those devices.
+DOS images require a nonzero disk signature; GPT images use partition GUIDs.
+The rootfs and extension images must have distinct partition identities.
+Initrd and pmem rootfs boot paths retain their existing device selection.
+
+Firecracker does not implement extension cold-plugging yet. Each additional
+backend needs to translate the `GuestExtensionImage` entries into its native
 block device attachment API. The runtime configuration, guest-side mounting,
-and agent path resolution are completely hypervisor-independent.
+and agent path resolution are shared across hypervisors.
 
 ### Guest-side: mounting extensions
 
@@ -339,8 +349,7 @@ shaped the way they are):
 schema_version = 1
 
 [paths]
-"ocicrypt-config" = "etc/ocicrypt_config.json"
-"pause-bundle"    = "pause_bundle"
+"pause-bundle" = "pause_bundle"
 
 [[process]]
 id          = "attestation-agent"
@@ -362,7 +371,7 @@ id          = "confidential-data-hub"
 level       = 2
 path        = "usr/local/bin/confidential-data-hub"
 config      = "${cdh_config_path}"
-env         = { OCICRYPT_KEYPROVIDER_CONFIG = "${ocicrypt_config_path}", PATH = "${extension_root}/usr/sbin:/bin:/sbin:/usr/bin:/usr/sbin" }
+env         = { PATH = "${extension_root}/usr/sbin:/bin:/sbin:/usr/bin:/usr/sbin" }
 wait_socket = "${cdh_socket}"
 
 [[process]]
@@ -383,8 +392,18 @@ inside the extension first and falls back to the legacy location otherwise:
 | attestation-agent(-nv) | `/run/kata-extensions/coco/usr/local/bin/attestation-agent[-nv]` | `/usr/local/bin/attestation-agent` |
 | confidential-data-hub  | `/run/kata-extensions/coco/usr/local/bin/confidential-data-hub` | `/usr/local/bin/confidential-data-hub` |
 | api-server-rest        | `/run/kata-extensions/coco/usr/local/bin/api-server-rest`   | `/usr/local/bin/api-server-rest` |
-| ocicrypt_config.json   | `/run/kata-extensions/coco/etc/ocicrypt_config.json`        | `/etc/ocicrypt_config.json`     |
 | pause_bundle           | `/run/kata-extensions/coco/pause_bundle`                    | `/pause_bundle`                 |
+
+`ocicrypt_config.json` is not part of this table: it is shipped neither in the
+extension nor in the confidential rootfs. The default extension manifest and
+kata-agent's built-in launch plan leave `OCICRYPT_KEYPROVIDER_CONFIG` unset
+because CDH no longer requires it: CDH generates the file itself under its own
+`/run` tmpfs directory. This does not remove the override. CDH still honors an
+operator-provided value inherited from kata-agent, and an extension manifest
+can still set the variable in a process `env` table to select a different,
+pre-existing key provider config. Kata-agent retains an internal compatibility
+shim for older CoCo extension manifests that reference
+`${ocicrypt_config_path}`.
 
 This approach:
 
@@ -429,8 +448,8 @@ otherwise meant to *eliminate* duplication.
 - A single CoCo extension serves **both** plain confidential guests (TEE evidence
   only) and confidential GPU guests (TEE + GPU evidence). The only thing that
   differs between them is which attestation-agent binary runs; everything else
-  in the extension (confidential-data-hub, api-server-rest, ocicrypt config, pause
-  bundle, `cryptsetup`) is shared verbatim. Splitting the NVIDIA attester into
+  in the extension (confidential-data-hub, api-server-rest, pause bundle,
+  `cryptsetup`) is shared verbatim. Splitting the NVIDIA attester into
   its own extension would duplicate that shared payload and force every confidential
   GPU guest to compose two CoCo-flavoured extensions instead of one.
 - The **cost** of keeping both builds together is precisely the manifest's
@@ -553,7 +572,7 @@ because of the flavour, not because the NVIDIA image is a special case.
 
 The full-distro `kata-containers.img` is built as before, but **without** CoCo
 guest components (attestation-agent, confidential-data-hub, api-server-rest,
-ocicrypt config, pause bundle). It includes:
+pause bundle). It includes:
 
 - The kata-agent
 - systemd and the `kata-extension-mount@.service` template unit
@@ -586,9 +605,11 @@ scratch OCI **container** image guest-components publishes in the
 and exports the filesystem into `kata-static-coco-guest-components.tar.zst`.
 This is distinct from the EROFS disk image (`extension_image`) used by the
 runtime-rs composable extension path. The container payload includes the
-guest-component binaries, `cryptsetup`, the pause bundle, and
-`etc/ocicrypt_config.json`, so confidential rootfs builds no longer need a
-separate `pause-image` tarball or a local guest-components compile.
+guest-component binaries, `cryptsetup`, and the pause bundle, so confidential
+rootfs builds no longer need a separate `pause-image` tarball or a local
+guest-components compile. (`ocicrypt_config.json` is not part of this payload;
+CDH generates it itself under `/run` on first launch unless
+`OCICRYPT_KEYPROVIDER_CONFIG` selects a pre-existing config.)
 
 #### CoCo guest extension image
 
@@ -696,9 +717,9 @@ However, several gaps make it unsuitable as a direct replacement for the
 custom mounting approach described here:
 
 - **Hierarchy coverage** — sysext only merges into `/usr/` and `/opt/`.
-  Files under `/etc/` (e.g. `ocicrypt_config.json`) require the separate
-  `confext` mechanism, and files outside these three hierarchies (e.g.
-  `/pause_bundle/`) cannot be delivered via sysext or confext at all.
+  Files under `/etc/` require the separate `confext` mechanism, and files
+  outside these three hierarchies (e.g. `/pause_bundle/`) cannot be delivered
+  via sysext or confext at all.
 
 - **Block device bridging** — sysext discovers images from well-known
   directories (`/var/lib/extensions/`, `/run/extensions/`), not from raw

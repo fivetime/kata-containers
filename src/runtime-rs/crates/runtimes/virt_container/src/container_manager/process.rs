@@ -13,15 +13,12 @@ use awaitgroup::{WaitGroup, Worker as WaitGroupWorker};
 use common::types::{ContainerProcess, ProcessExitStatus, ProcessStateInfo, ProcessStatus, PID};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{watch, RwLock};
+use tracing::{Instrument, Span};
 
 use super::container::Container;
 use super::io::{BinaryLogger, ContainerIo, PassfdIo, ShimIo};
 use super::logger_with_process;
-
-/// Exit status returned when containerd/shim is unable to determine
-/// the actual exit status of a process. This matches containerd's
-/// UnknownExitStatus constant.
-const UNKNOWN_EXIT_STATUS: i32 = 255;
+use crate::UNKNOWN_EXIT_STATUS;
 
 pub type ProcessWatcher = (
     Option<watch::Receiver<bool>>,
@@ -200,52 +197,52 @@ impl Process {
     ) -> Result<()> {
         let logger = self.logger.clone();
         info!(logger, "start passfd io wait");
+        let wait_span =
+            common::detached_wait_span!("process.wait", &Span::current(), &self.process);
         let process = self.process.clone();
         let exit_status = self.exit_status.clone();
         let exit_notifier = self.exit_watcher_tx.take();
         let status = self.status.clone();
 
-        tokio::spawn(async move {
+        let wait_task = async move {
             let req = agent::WaitProcessRequest {
                 process_id: process.clone().into(),
             };
 
             info!(logger, "begin passfd io wait process");
-            let resp = match agent.wait_process(req).await {
-                Ok(ret) => ret,
+            // An unknown exit must still trigger cleanup without reporting success.
+            let exit_code = match agent.wait_process(req).await {
+                Ok(ret) => {
+                    info!(
+                        logger,
+                        "end passfd io wait process exit code {}", ret.status
+                    );
+                    ret.status
+                }
                 Err(e) => {
                     error!(logger, "failed to passfd io wait process {:?}", e);
-                    return;
+                    UNKNOWN_EXIT_STATUS
                 }
             };
-
-            info!(
-                logger,
-                "end passfd io wait process exit code {}", resp.status
-            );
 
             let containers = containers.read().await;
             let container_id = &process.container_id.container_id;
-            let c = match containers.get(container_id) {
-                Some(c) => c,
-                None => {
+            if let Some(c) = containers.get(container_id) {
+                if let Err(err) = c.stop_process(&process).await {
                     error!(
                         logger,
-                        "Failed to stop process, since container {} not found", container_id
+                        "Failed to stop process, process = {:?}, err = {:?}", process, err
                     );
-                    return;
                 }
-            };
-
-            if let Err(err) = c.stop_process(&process).await {
+            } else {
                 error!(
                     logger,
-                    "Failed to stop process, process = {:?}, err = {:?}", process, err
+                    "Failed to stop process, since container {} not found", container_id
                 );
             }
 
             let mut exit_status = exit_status.write().await;
-            exit_status.update_exit_code(resp.status);
+            exit_status.update_exit_code(exit_code);
             drop(exit_status);
 
             let mut status = status.write().await;
@@ -254,7 +251,8 @@ impl Process {
 
             drop(exit_notifier);
             info!(logger, "end passfd io wait thread");
-        });
+        };
+        tokio::spawn(wait_task.instrument(wait_span));
         Ok(())
     }
 
@@ -379,12 +377,14 @@ impl Process {
     ) -> Result<()> {
         let logger = self.logger.clone();
         info!(logger, "start run io wait");
+        let wait_span =
+            common::detached_wait_span!("process.wait", &Span::current(), &self.process);
         let process = self.process.clone();
         let exit_status = self.exit_status.clone();
         let exit_notifier = self.exit_watcher_tx.take();
         let status = self.status.clone();
 
-        tokio::spawn(async move {
+        let wait_task = async move {
             // wait on all of the container's io stream terminated
             info!(logger, "begin wait group io");
             wg.wait().await;
@@ -440,7 +440,8 @@ impl Process {
 
             drop(exit_notifier);
             info!(logger, "end io wait thread");
-        });
+        };
+        tokio::spawn(wait_task.instrument(wait_span));
         Ok(())
     }
 
@@ -502,5 +503,29 @@ mod tests {
         ));
         assert!(!is_binary_stdio("/run/containerd/io/stdout"));
         assert!(!is_binary_stdio("file:///run/container.log"));
+    }
+
+    #[tokio::test]
+    async fn test_passfd_io_wait_agent_error() {
+        use super::*;
+        use std::time::Duration;
+
+        let container_process = ContainerProcess::new("container", "").unwrap();
+        let mut process = Process::new(&container_process, 0, "", None, None, None, false);
+        let (watcher, exit_status) = process.fetch_exit_watcher().unwrap();
+        let agent: Arc<dyn Agent> = Arc::new(agent::kata::KataAgent::new(Default::default()));
+
+        process
+            .passfd_io_wait(Arc::new(RwLock::new(HashMap::new())), agent)
+            .await
+            .unwrap();
+        let mut watcher = watcher.unwrap();
+        tokio::time::timeout(Duration::from_secs(30), watcher.changed())
+            .await
+            .expect("the exit is reported")
+            .unwrap_err();
+
+        assert_eq!(exit_status.read().await.exit_code, UNKNOWN_EXIT_STATUS);
+        assert_eq!(process.get_status().await, ProcessStatus::Stopped);
     }
 }

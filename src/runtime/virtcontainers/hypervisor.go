@@ -57,9 +57,6 @@ const (
 	// DragonballHypervisor is the Dragonball hypervisor.
 	DragonballHypervisor HypervisorType = "dragonball"
 
-	// VirtFrameworkHypervisor is the Darwin Virtualization.framework hypervisor
-	VirtframeworkHypervisor HypervisorType = "virtframework"
-
 	// RemoteHypervisor is the Remote hypervisor.
 	RemoteHypervisor HypervisorType = "remote"
 
@@ -100,9 +97,19 @@ var (
 )
 
 // In some architectures the maximum number of vCPUs depends on the number of physical cores.
-// TODO (dcantah): Find a suitable value for darwin/vfw. Seems perf degrades if > number of host
-// cores.
 var defaultMaxVCPUs = govmm.MaxVCPUs()
+
+// MaxVCPUs returns the vCPU limit supported by Kata for this hypervisor.
+func MaxVCPUs(hypervisorType HypervisorType) uint32 {
+	if hypervisorType == ClhHypervisor && runtime.GOARCH == "amd64" {
+		// Match the existing Cloud Hypervisor backend detection: MSHV keeps its old limit.
+		if _, err := os.Stat("/dev/mshv"); err != nil {
+			// Cloud Hypervisor v48+ on KVM supports larger guests; match the kernel's NR_CPUS.
+			return 512
+		}
+	}
+	return defaultMaxVCPUs
+}
 
 // RootfsDriver describes a rootfs driver.
 type RootfsDriver string
@@ -389,9 +396,6 @@ func (hType *HypervisorType) Set(value string) error {
 	case "dragonball":
 		*hType = DragonballHypervisor
 		return nil
-	case "virtframework":
-		*hType = VirtframeworkHypervisor
-		return nil
 	case "remote":
 		*hType = RemoteHypervisor
 		return nil
@@ -464,6 +468,13 @@ type Param struct {
 	Value string
 }
 
+var (
+	x86NoTimerCheck = Param{"no_timer_check", ""}
+	// Linux 7.3 removed noreplace-smp. Older kernels accept =1, which
+	// keeps the option out of init's argv on kernels without the handler.
+	x86NoReplaceSMP = Param{"noreplace-smp", "1"}
+)
+
 // GuestExtensionImage represents an additional block device image to attach to the VM
 // (e.g. CoCo extension, GPU extension).
 type GuestExtensionImage struct {
@@ -529,6 +540,10 @@ type HypervisorConfig struct {
 	// BlockDeviceDriver specifies the driver to be used for block device
 	// either VirtioSCSI or VirtioBlock with the default driver being defaultBlockDriver
 	BlockDeviceDriver string
+
+	// BlockDeviceReadOnlySlots reserves the last N Firecracker disk slots as
+	// read-only before boot. Zero disables read-only attachments.
+	BlockDeviceReadOnlySlots uint32
 
 	// HypervisorMachineType specifies the type of machine being
 	// emulated.

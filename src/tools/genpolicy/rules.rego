@@ -68,7 +68,7 @@ S_NAMESPACE_KEY = "io.kubernetes.cri.sandbox-namespace"
 CRI_CONTAINER_TYPE_KEY = "io.kubernetes.cri.container-type"
 KATA_CONTAINER_TYPE_KEY = "io.katacontainers.pkg.oci.container_type"
 CDI_VFIO_ANNOTATION_PREFIX = "cdi.k8s.io/vfio"
-VFIO_PCI_ADDRESS_REGEX = "^[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[01][0-9a-fA-F]\\.[0-7]=[0-9a-fA-F]{2}/[0-9a-fA-F]{2}$"
+VFIO_PCI_ADDRESS_REGEX = "^[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[01][0-9a-fA-F]\\.[0-7]=[0-9a-fA-F]{2}/[0-9a-fA-F]{2}(\\.[0-7])?$"
 
 CreateContainerRequest := {"ops": ops, "allowed": true} if {
     # Check if the input request should be rejected even before checking the
@@ -1686,10 +1686,19 @@ CreateSandboxRequest := {"ops": [add_sandbox_to_state], "allowed": true} if {
     print("CreateSandboxRequest: i_pidns =", i_pidns)
     i_pidns == false
     allow_sandbox_storages(input.storages)
+    allow_sandbox_hostname(input.hostname)
 
     state := get_state()
     not state["sandbox_created"]
     add_sandbox_to_state := state_allows("sandbox_created", true)
+}
+
+# The agent uses it for the sandbox UTS namespace and, in case the Sandbox API
+# is used, for populating the /etc/hostname bind mount of every container.
+allow_sandbox_hostname(i_hostname) if {
+    p_hostname := policy_data.sandbox.hostname
+    print("allow_sandbox_hostname: p_hostname =", p_hostname, "i_hostname =", i_hostname)
+    regex.match(p_hostname, i_hostname)
 }
 
 allow_exec(p_container, i_process) if {
@@ -1872,9 +1881,9 @@ GetDiagnosticDataRequest if {
 }
 
 RemoveContainerRequest := {"ops": ops, "allowed": true} if {
-    print("RemoveContainerRequest: input =", input)
+    print("RemoveContainerRequest 1: input =", input)
 
-    # Delete input.container_id from p_state
+    # Delete input.container_id from policy state.
     ops_builder1 := []
 
     ret = get_state_container(input.container_id)
@@ -1884,5 +1893,10 @@ RemoveContainerRequest := {"ops": ops, "allowed": true} if {
 
     ops := concat_op_if_not_null(ops_builder1, del_container)
 
-    print("RemoveContainerRequest: true")
+    print("RemoveContainerRequest 1: true")
+}
+RemoveContainerRequest := {"ops": [], "allowed": true} if {
+    print("RemoveContainerRequest 2: input =", input)
+    not get_state_container(input.container_id)
+    print("RemoveContainerRequest 2: true")
 }
