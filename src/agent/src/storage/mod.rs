@@ -610,6 +610,14 @@ pub fn recursive_ownership_change(
     gid: Option<Gid>,
     read_only: bool,
 ) -> Result<()> {
+    // We do not want to change the permission of the underlying file
+    // using symlink. Hence we skip symlinks from recursive ownership
+    // and permission changes. Asked before anything else: is_dir() follows
+    // the link, and one that leads to a directory above it has no end.
+    if path.is_symlink() {
+        return Ok(());
+    }
+
     let mut mask = if read_only { RO_MASK } else { RW_MASK };
     if path.is_dir() {
         for entry in fs::read_dir(path)? {
@@ -617,13 +625,6 @@ pub fn recursive_ownership_change(
         }
         mask |= EXEC_MASK;
         mask |= MODE_SETGID;
-    }
-
-    // We do not want to change the permission of the underlying file
-    // using symlink. Hence we skip symlinks from recursive ownership
-    // and permission changes.
-    if path.is_symlink() {
-        return Ok(());
     }
 
     nix::unistd::chown(path, uid, gid)?;
@@ -770,6 +771,27 @@ mod tests {
                 assert!(error_msg.contains(d.error_contains), "{}", msg);
             }
         }
+    }
+
+    #[test]
+    fn test_ownership_change_does_not_follow_links() {
+        skip_if_not_root!();
+        let outside = tempdir().unwrap();
+        let kept = outside.path().join("kept");
+        File::create(&kept).unwrap();
+        let volume = tempdir().unwrap();
+        File::create(volume.path().join("f")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), volume.path().join("out")).unwrap();
+        std::os::unix::fs::symlink(volume.path(), volume.path().join("up")).unwrap();
+        std::os::unix::fs::symlink("nowhere", volume.path().join("dangling")).unwrap();
+
+        recursive_ownership_change(volume.path(), None, Some(Gid::from_raw(4321)), false).unwrap();
+
+        let gid = |p: &Path| p.metadata().unwrap().gid();
+        assert_eq!(gid(volume.path()), 4321);
+        assert_eq!(gid(&volume.path().join("f")), 4321);
+        assert_ne!(gid(outside.path()), 4321);
+        assert_ne!(gid(&kept), 4321);
     }
 
     #[test]
