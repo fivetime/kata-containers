@@ -84,7 +84,7 @@ use resource::coco_data::initdata::{
 use resource::coco_data::initdata_block;
 use resource::manager::ManagerArgs;
 use resource::network::{dan_config_path, DanNetworkConfig, NetworkConfig, NetworkWithNetNsConfig};
-use resource::volume::direct_volumes::guest_volume::grow_shared_volume;
+use resource::volume::direct_volumes::guest_volume::{grow_shared_volume, sandbox_exports};
 use resource::{ResourceConfig, ResourceManager};
 use runtime_spec as spec;
 use std::collections::HashSet;
@@ -105,6 +105,8 @@ use crate::vmm_process::VmmProcessIdentity;
 pub(crate) const VIRTCONTAINER: &str = "virt_container";
 
 const STOP_VM_TIMEOUT: Duration = Duration::from_secs(15);
+// The exit of the sandbox waits for this, and containerd does not wait long.
+const RELEASE_EXPORTS_TIMEOUT: Duration = Duration::from_secs(5);
 const LATE_VM_EXIT_TIMEOUT: Duration = Duration::from_secs(90);
 const CLEANUP_RETRY_DELAY: Duration = Duration::from_secs(5);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(120);
@@ -175,6 +177,8 @@ pub struct VirtSandbox {
     cleanup_steps: Arc<Mutex<CleanupSteps>>,
     shutdown_started: Arc<AtomicBool>,
     teardown_started: Arc<AtomicBool>,
+    /// The guest has exports mounted that it is to unmount at the end.
+    has_exports: Arc<AtomicBool>,
     // Held until the container exit is on the channel, which shutdown() waits
     // for before it breaks the service loop.
     publishing_exit: Arc<Mutex<()>>,
@@ -370,6 +374,7 @@ impl VirtSandbox {
             cleanup_steps: Arc::new(Mutex::new(CleanupSteps::default())),
             shutdown_started: Arc::new(AtomicBool::new(false)),
             teardown_started: Arc::new(AtomicBool::new(false)),
+            has_exports: Arc::new(AtomicBool::new(false)),
             publishing_exit: Arc::new(Mutex::new(())),
             exit_pending: Arc::new(watch::channel(false).0),
             vmm_exit_confirmed: CancellationToken::new(),
@@ -458,6 +463,25 @@ impl VirtSandbox {
             STOP_VM_TIMEOUT,
         )
         .await
+    }
+
+    /// Have the guest unmount its exports, once. What was written then is on
+    /// the server, and the files the pod had open or locked are free for the
+    /// other clients, which otherwise wait for this one's lease to run out.
+    async fn release_exports(&self) {
+        if !self.has_exports.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        match timeout(
+            RELEASE_EXPORTS_TIMEOUT,
+            self.agent.destroy_sandbox(agent::Empty::new()),
+        )
+        .await
+        {
+            Ok(Ok(_)) => info!(sl!(), "guest released its exports"),
+            Ok(Err(err)) => warn!(sl!(), "guest did not release its exports: {err:#}"),
+            Err(_) => warn!(sl!(), "guest did not release its exports in time"),
+        }
     }
 
     async fn teardown(&self) {
@@ -1484,14 +1508,19 @@ impl Sandbox for VirtSandbox {
         // create sandbox in vm
         let agent_config = self.agent.agent_config().await;
         let kernel_modules = KernelModule::set_kernel_modules(agent_config.kernel_modules)?;
+        let mut storages = self
+            .resource_manager
+            .get_storage_for_sandbox(self.shm_size)
+            .await
+            .context("get storages for sandbox")?;
+        let exports = sandbox_exports(&sandbox_config.annotations).context("sandbox exports")?;
+        self.has_exports
+            .store(!exports.is_empty(), Ordering::Release);
+        storages.extend(exports);
         let req = agent::CreateSandboxRequest {
             hostname: sandbox_config.hostname.clone(),
             dns: sandbox_config.dns.clone(),
-            storages: self
-                .resource_manager
-                .get_storage_for_sandbox(self.shm_size)
-                .await
-                .context("get storages for sandbox")?,
+            storages,
             sandbox_pidns: false,
             sandbox_id: id.to_string(),
             guest_hook_path: self
@@ -1707,6 +1736,8 @@ impl Sandbox for VirtSandbox {
             return Ok(());
         }
 
+        self.release_exports().await;
+
         if !self.stop_vm(vmm_exit_watched).await {
             self.record_stop(255, SystemTime::now(), false).await;
             return Ok(());
@@ -1900,6 +1931,8 @@ impl Sandbox for VirtSandbox {
         if is_sandbox_container {
             info!(sl!(), "stop monitor");
             self.monitor.stop().await;
+            // It takes the network, which containerd removes on the exit.
+            self.release_exports().await;
         }
 
         // Publishing first lets containerd remove a CNI netns before a
@@ -2177,6 +2210,7 @@ impl Persist for VirtSandbox {
             cleanup_steps: Arc::new(Mutex::new(CleanupSteps::default())),
             shutdown_started: Arc::new(AtomicBool::new(false)),
             teardown_started: Arc::new(AtomicBool::new(false)),
+            has_exports: Arc::new(AtomicBool::new(false)),
             publishing_exit: Arc::new(Mutex::new(())),
             exit_pending: Arc::new(watch::channel(false).0),
             vmm_exit_confirmed,

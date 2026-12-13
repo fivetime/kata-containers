@@ -16,8 +16,8 @@ use tokio::sync::RwLock;
 use crate::volume::{
     direct_volumes::{
         get_direct_volume_path, guest_volume, rawblock_volume, spdk_volume, vfio_volume,
-        volume_mount_info, KATA_DIRECT_VOLUME_TYPE, KATA_SPDK_VOLUME_TYPE, KATA_SPOOL_VOLUME_TYPE,
-        KATA_TMPFS_VOLUME_TYPE, KATA_VFIO_VOLUME_TYPE,
+        volume_mount_info, KATA_DIRECT_VOLUME_TYPE, KATA_NFS_VOLUME_TYPE, KATA_SPDK_VOLUME_TYPE,
+        KATA_SPOOL_VOLUME_TYPE, KATA_TMPFS_VOLUME_TYPE, KATA_VFIO_VOLUME_TYPE,
     },
     utils::KATA_MOUNT_BIND_TYPE,
     Volume,
@@ -28,6 +28,7 @@ enum DirectVolumeType {
     Spdk,
     Vfio,
     Tmpfs,
+    Nfs,
 }
 
 fn to_volume_type(volume_type: &str) -> DirectVolumeType {
@@ -35,6 +36,7 @@ fn to_volume_type(volume_type: &str) -> DirectVolumeType {
         KATA_SPDK_VOLUME_TYPE | KATA_SPOOL_VOLUME_TYPE => DirectVolumeType::Spdk,
         KATA_VFIO_VOLUME_TYPE => DirectVolumeType::Vfio,
         KATA_TMPFS_VOLUME_TYPE => DirectVolumeType::Tmpfs,
+        KATA_NFS_VOLUME_TYPE => DirectVolumeType::Nfs,
         _ => DirectVolumeType::RawBlock,
     }
 }
@@ -97,6 +99,10 @@ pub(crate) async fn handle_direct_volume(
         DirectVolumeType::Tmpfs => Arc::new(
             guest_volume::GuestTmpfsVolume::new(m, &mount_info)
                 .with_context(|| format!("new guest tmpfs volume {m:?}"))?,
+        ),
+        DirectVolumeType::Nfs => Arc::new(
+            guest_volume::GuestNfsVolume::new(m, &mount_info)
+                .with_context(|| format!("new guest nfs volume {m:?}"))?,
         ),
     };
 

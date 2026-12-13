@@ -48,6 +48,10 @@ pub const KATA_BLOCK_VOLUME_CREATE_FS: &str = "create_filesystem";
 /// volume that is to be mounted, relative to the volume's root.
 pub const KATA_VOLUME_SUB_PATH: &str = "sub_path";
 
+/// STORAGE_INTERFACE_PREFIX starts the name of a sandbox interface that is for the guest to
+/// reach file servers through, and not for the containers to use.
+pub const STORAGE_INTERFACE_PREFIX: &str = "kata-stor";
+
 /// KATA_GUEST_FILES_DIR is where the guest keeps its own copies of host files which containers
 /// may write to. It is guest memory, unlike the shared directory, which is the host's.
 pub const KATA_GUEST_FILES_DIR: &str = "/run/kata-containers/sandbox/files/";

@@ -29,6 +29,7 @@ use std::fmt;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ops::Deref;
+use std::os::fd::RawFd;
 use std::str::{self, FromStr};
 
 /// Search criteria to use when looking for a link in `find_link`.
@@ -223,6 +224,24 @@ impl Handle {
         }
 
         Ok(())
+    }
+
+    /// Move the link with this MAC address to another network namespace.
+    pub async fn move_link(&self, mac: &str, netns: RawFd) -> Result<()> {
+        let link = self.find_link(LinkFilter::Address(mac)).await?;
+        let msg = LinkUnspec::new_with_index(link.index())
+            .setns_by_fd(netns)
+            .build();
+        self.handle.link().change(msg).execute().await?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub async fn add_dummy(&self, name: &str, mac: &str) {
+        let msg = rtnetlink::LinkDummy::new(name)
+            .address(parse_mac_address(mac).unwrap().to_vec())
+            .build();
+        self.handle.link().add(msg).execute().await.unwrap();
     }
 
     pub async fn handle_localhost(&self) -> Result<()> {

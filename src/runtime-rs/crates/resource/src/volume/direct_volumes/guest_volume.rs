@@ -20,15 +20,21 @@
 //! A registration of type `tmpfs` has no device: `device` is the name the
 //! volume goes by within the pod, and the guest mounts a tmpfs with the
 //! registration's options.
+//!
+//! A registration of type `nfs` is an export, `device`, that the guest mounts
+//! over the sandbox's storage network: an interface of the network namespace
+//! whose name starts with `kata-stor`, which the containers do not get. The
+//! registration of a sandbox ([`sandbox_exports`]) names the exports to mount
+//! before any container runs, so that a failure is the sandbox's.
 
-use std::path::PathBuf;
+use std::{collections::HashMap, path::PathBuf};
 
 use agent::{FSGroup, FSGroupChangePolicy, Storage};
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use base64::{engine::general_purpose::URL_SAFE, Engine as _};
 use hypervisor::device::device_manager::DeviceManager;
-use kata_types::device::{DRIVER_EPHEMERAL_TYPE, DRIVER_VOLUME_SUB_PATH_TYPE};
+use kata_types::device::{DRIVER_EPHEMERAL_TYPE, DRIVER_NFS_TYPE, DRIVER_VOLUME_SUB_PATH_TYPE};
 use kata_types::mount::{
     kata_guest_sandbox_dir, DirectVolumeMountInfo, KATA_EPHEMERAL_VOLUME_TYPE, KATA_VOLUME_SUB_PATH,
 };
@@ -38,7 +44,9 @@ use tokio::sync::RwLock;
 
 use crate::block_device::agent_storage_source_from_block_config;
 use crate::volume::{
-    direct_volumes::{volume_mount_info, KATA_DIRECT_VOLUME_TYPE},
+    direct_volumes::{
+        get_direct_volume_path, volume_mount_info, KATA_DIRECT_VOLUME_TYPE, KATA_NFS_VOLUME_TYPE,
+    },
     utils::{KATA_MOUNT_BIND_TYPE, KATA_MOUNT_RBIND_TYPE},
     Volume,
 };
@@ -211,6 +219,101 @@ impl Volume for GuestTmpfsVolume {
     }
 }
 
+fn nfs_storage(mount_info: &DirectVolumeMountInfo) -> Result<Storage> {
+    if mount_info.device.is_empty() {
+        return Err(anyhow!("an nfs direct volume names no export"));
+    }
+    Ok(Storage {
+        driver: DRIVER_NFS_TYPE.to_string(),
+        source: mount_info.device.clone(),
+        fs_type: mount_info.fs_type.clone(),
+        options: mount_info.options.clone(),
+        // The sandbox's: see sandbox_exports.
+        shared: true,
+        fs_group: fs_group(mount_info)?,
+        mount_point: shared_mount_point(&nfs_volume_id(mount_info)),
+        ..Default::default()
+    })
+}
+
+fn nfs_volume_id(mount_info: &DirectVolumeMountInfo) -> String {
+    format!("{KATA_NFS_VOLUME_TYPE}:{}", mount_info.device)
+}
+
+/// The annotation containerd gives a sandbox's spec the pod's uid in.
+const SANDBOX_UID_ANNOTATION: &str = "io.kubernetes.cri.sandbox-uid";
+
+/// The exports to mount as the sandbox is created.
+///
+/// Whoever runs the pod registers them under `/sandbox/<uid of the pod>`:
+/// the `options` of that registration are the paths of nfs volumes
+/// registered as containers will mount them.
+pub fn sandbox_exports<S: std::hash::BuildHasher>(
+    annotations: &HashMap<String, String, S>,
+) -> Result<Vec<Storage>> {
+    let Some(uid) = annotations
+        .get(SANDBOX_UID_ANNOTATION)
+        .filter(|uid| !uid.is_empty())
+    else {
+        return Ok(vec![]);
+    };
+    let path = format!("/sandbox/{uid}");
+    if get_direct_volume_path(&path).is_err() {
+        return Ok(vec![]);
+    }
+    let registered =
+        volume_mount_info(&path).with_context(|| format!("read the registration {path}"))?;
+    let mut storages: Vec<Storage> = vec![];
+    for volume in &registered.options {
+        let mount_info =
+            volume_mount_info(volume).with_context(|| format!("read the registration {volume}"))?;
+        if mount_info.volume_type != KATA_NFS_VOLUME_TYPE {
+            return Err(anyhow!("{volume} is not an nfs volume"));
+        }
+        let storage = nfs_storage(&mount_info)?;
+        if !storages
+            .iter()
+            .any(|s| s.mount_point == storage.mount_point)
+        {
+            storages.push(storage);
+        }
+    }
+    Ok(storages)
+}
+
+/// An NFS export the guest mounts, shared by the containers of the pod.
+pub(crate) struct GuestNfsVolume {
+    storages: Vec<Storage>,
+    mount: oci::Mount,
+}
+
+impl GuestNfsVolume {
+    pub(crate) fn new(m: &oci::Mount, mount_info: &DirectVolumeMountInfo) -> Result<Self> {
+        let base = nfs_storage(mount_info)?;
+        let (storages, mount) = shared_mount(base, &nfs_volume_id(mount_info), m, mount_info)?;
+        Ok(Self { storages, mount })
+    }
+}
+
+#[async_trait]
+impl Volume for GuestNfsVolume {
+    fn get_volume_mount(&self) -> Result<Vec<oci::Mount>> {
+        Ok(vec![self.mount.clone()])
+    }
+
+    fn get_storage(&self) -> Result<Vec<Storage>> {
+        Ok(self.storages.clone())
+    }
+
+    fn get_device_id(&self) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    async fn cleanup(&self, _device_manager: &RwLock<DeviceManager>) -> Result<()> {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -296,5 +399,46 @@ mod tests {
         assert!(!is_shared_in_pod(&info(&[])));
         assert!(!is_shared_in_pod(&info(&[("sharedInPod", "false")])));
         assert!(is_shared_in_pod(&info(&[("sharedInPod", "true")])));
+    }
+
+    #[test]
+    fn test_nfs_volume() {
+        let info = DirectVolumeMountInfo {
+            volume_type: "nfs".to_string(),
+            device: "192.0.2.1:/export".to_string(),
+            fs_type: "nfs4".to_string(),
+            options: vec!["addr=192.0.2.1".to_string()],
+            metadata: HashMap::from([
+                ("subPath".to_string(), "a/b".to_string()),
+                ("fsGroup".to_string(), "1000".to_string()),
+            ]),
+        };
+        let volume = GuestNfsVolume::new(&mount(&["ro"]), &info).unwrap();
+        assert_eq!(volume.storages.len(), 2);
+        let base = &volume.storages[0];
+        assert_eq!(base.driver, "nfs");
+        assert_eq!(base.source, "192.0.2.1:/export");
+        assert!(base.shared);
+        assert_eq!(base.fs_group.as_ref().unwrap().group_id, 1000);
+        // What is mounted with the sandbox is what the containers bind from.
+        assert_eq!(nfs_storage(&info).unwrap().mount_point, base.mount_point);
+        assert_eq!(volume.storages[1].source, base.mount_point);
+        // Read-only for this container is no matter of the export's mount.
+        assert!(!base.options.contains(&"ro".to_string()));
+
+        let nameless = DirectVolumeMountInfo::default();
+        assert!(GuestNfsVolume::new(&mount(&[]), &nameless).is_err());
+    }
+
+    #[test]
+    fn test_sandbox_without_exports() {
+        assert!(sandbox_exports(&HashMap::<String, String>::new())
+            .unwrap()
+            .is_empty());
+        let unregistered = HashMap::from([(
+            SANDBOX_UID_ANNOTATION.to_string(),
+            "no-such-pod".to_string(),
+        )]);
+        assert!(sandbox_exports(&unregistered).unwrap().is_empty());
     }
 }

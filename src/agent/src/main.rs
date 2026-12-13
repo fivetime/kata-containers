@@ -57,6 +57,7 @@ pub mod random;
 mod sandbox;
 mod signal;
 mod storage;
+mod storage_network;
 mod uevent;
 mod util;
 mod version;
