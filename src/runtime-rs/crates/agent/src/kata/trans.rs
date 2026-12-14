@@ -6,10 +6,12 @@
 
 use std::convert::Into;
 
+use protobuf::Enum;
 use protocols::{
     agent::{self, Metrics, OOMEvent},
     csi, empty, health, types,
 };
+use serde_json::json;
 
 use crate::{
     types::{
@@ -886,12 +888,30 @@ impl From<VolumeStatsRequest> for agent::VolumeStatsRequest {
 
 impl From<csi::VolumeStatsResponse> for VolumeStatsResponse {
     fn from(from: csi::VolumeStatsResponse) -> Self {
-        let result: String = format!(
-            "Usage: {:?} Volume Condition: {:?}",
-            from.usage(),
-            from.volume_condition()
-        );
-        Self { data: result }
+        // What the Go runtime returns, for the same clients.
+        let usage: Vec<_> = from
+            .usage()
+            .iter()
+            .map(|u| {
+                json!({
+                    "available": u.available(),
+                    "total": u.total(),
+                    "used": u.used(),
+                    "unit": u.unit().value(),
+                })
+            })
+            .collect();
+        let condition = from.volume_condition();
+        Self {
+            data: json!({
+                "usage": usage,
+                "volume_condition": {
+                    "abnormal": condition.abnormal(),
+                    "message": condition.message(),
+                },
+            })
+            .to_string(),
+        }
     }
 }
 
@@ -920,5 +940,34 @@ impl From<AddSwapPathRequest> for agent::AddSwapPathRequest {
             path: from.path,
             ..Default::default()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_volume_stats_are_json() {
+        let mut usage = csi::VolumeUsage::new();
+        usage.set_available(3);
+        usage.set_total(5);
+        usage.set_used(2);
+        usage.set_unit(csi::volume_usage::Unit::BYTES);
+        let mut condition = csi::VolumeCondition::new();
+        condition.set_message("OK".to_string());
+        let mut stats = csi::VolumeStatsResponse::new();
+        stats.set_usage(vec![usage]);
+        stats.set_volume_condition(condition);
+
+        let data: serde_json::Value =
+            serde_json::from_str(&VolumeStatsResponse::from(stats).data).unwrap();
+        assert_eq!(
+            data,
+            json!({
+                "usage": [{"available": 3, "total": 5, "used": 2, "unit": 1}],
+                "volume_condition": {"abnormal": false, "message": "OK"},
+            })
+        );
     }
 }
