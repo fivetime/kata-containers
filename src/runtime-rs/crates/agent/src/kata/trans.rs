@@ -27,8 +27,8 @@ use crate::{
         SetGuestDateTimeRequest, SetIPTablesRequest, SetIPTablesResponse, SharedMount,
         SignalProcessRequest, StatsContainerResponse, Storage, StringUser, ThrottlingData,
         TtyWinResizeRequest, UpdateContainerRequest, UpdateInterfaceRequest, UpdateRoutesRequest,
-        VersionCheckResponse, VolumeStatsRequest, VolumeStatsResponse, WaitProcessRequest,
-        WriteStreamRequest,
+        UpdateStorageTlsRequest, VersionCheckResponse, VolumeStatsRequest, VolumeStatsResponse,
+        WaitProcessRequest, WriteStreamRequest,
     },
     GetDiagnosticDataRequest, GetDiagnosticDataResponse, GetGuestDetailsRequest, OomEventResponse,
     SetPolicyRequest, WaitProcessResponse, WriteStreamResponse,
@@ -911,6 +911,16 @@ impl From<csi::VolumeStatsResponse> for VolumeStatsResponse {
                 },
             })
             .to_string(),
+        }
+    }
+}
+
+impl From<UpdateStorageTlsRequest> for agent::UpdateStorageTlsRequest {
+    fn from(from: UpdateStorageTlsRequest) -> Self {
+        Self {
+            cert: from.cert,
+            ca: from.ca,
+            ..Default::default()
         }
     }
 }

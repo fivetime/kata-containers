@@ -8,7 +8,7 @@
 // the handler function should be invoked, and the corresponding data will be in the response
 
 use crate::shim_metrics::get_shim_metrics;
-use agent::ResizeVolumeRequest;
+use agent::{ResizeVolumeRequest, UpdateStorageTlsRequest};
 use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
 use common::Sandbox;
@@ -19,7 +19,7 @@ use url::form_urlencoded;
 
 use shim_interface::shim_mgmt::{
     AGENT_POLICY_URL, AGENT_URL, DIRECT_VOLUME_PATH_KEY, DIRECT_VOLUME_RESIZE_URL,
-    DIRECT_VOLUME_STATS_URL, IP6_TABLE_URL, IP_TABLE_URL, METRICS_URL,
+    DIRECT_VOLUME_STATS_URL, IP6_TABLE_URL, IP_TABLE_URL, METRICS_URL, STORAGE_TLS_URL,
 };
 
 // main router for response, this works as a multiplexer on
@@ -46,6 +46,7 @@ pub(crate) async fn handler_mux(
         (&Method::POST, DIRECT_VOLUME_RESIZE_URL) => {
             direct_volume_resize_handler(sandbox, req).await
         }
+        (&Method::POST, STORAGE_TLS_URL) => storage_tls_handler(sandbox, req).await,
         (&Method::GET, METRICS_URL) => metrics_url_handler(sandbox, req).await,
         (&Method::PUT, AGENT_POLICY_URL) => set_agent_policy_handler(sandbox, req).await,
         _ => Ok(not_found(req).await),
@@ -161,6 +162,27 @@ async fn direct_volume_resize_handler(
             .status(StatusCode::INTERNAL_SERVER_ERROR)
             .body(Full::new(Bytes::from(format!(
                 "Failed to resize volume: {e:#}"
+            ))))?),
+    }
+}
+
+// A new certificate for the sandbox's storage, from whoever issued the one
+// it was started with.
+async fn storage_tls_handler(
+    sandbox: Arc<dyn Sandbox>,
+    req: Request<Incoming>,
+) -> Result<Response<Full<Bytes>>> {
+    let body = req.into_body().collect().await?.to_bytes();
+    let update: UpdateStorageTlsRequest = serde_json::from_slice(&body)
+        .context("shim-mgmt: deserialize UpdateStorageTlsRequest failed")?;
+
+    match sandbox.update_storage_tls(update).await {
+        Ok(_) => Ok(Response::new(Full::new(Bytes::from("")))),
+        // Said to the caller, who has to know that the old one stays.
+        Err(e) => Ok(Response::builder()
+            .status(StatusCode::INTERNAL_SERVER_ERROR)
+            .body(Full::new(Bytes::from(format!(
+                "Failed to update the storage TLS client: {e:#}"
             ))))?),
     }
 }

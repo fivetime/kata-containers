@@ -77,6 +77,7 @@ service AgentService {
 	rpc AddSwapPath(AddSwapPathRequest) returns (google.protobuf.Empty);
 	rpc GetVolumeStats(VolumeStatsRequest) returns (VolumeStatsResponse);
 	rpc ResizeVolume(ResizeVolumeRequest) returns (google.protobuf.Empty);
+	rpc UpdateStorageTls(UpdateStorageTlsRequest) returns (google.protobuf.Empty);
 	rpc SetPolicy(SetPolicyRequest) returns (google.protobuf.Empty);
 }
 
@@ -611,6 +612,17 @@ message Metrics {
 message VolumeStatsRequest {
 	// The volume path on the guest outside the container
 	string volume_guest_path = 1;
+}
+
+// A new certificate for the key the sandbox mounts its network storage
+// with, and whom it is to believe to be the server. Either may be empty,
+// which leaves it as it is. Never a key: the one the sandbox was started
+// with stays, so that the two cannot be seen apart.
+message UpdateStorageTlsRequest {
+	// PEM
+	string cert = 1;
+	// PEM
+	string ca = 2;
 }
 
 message ResizeVolumeRequest {

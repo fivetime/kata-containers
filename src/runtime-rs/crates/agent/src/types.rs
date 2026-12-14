@@ -583,6 +583,15 @@ pub struct OomEventResponse {
     pub container_id: String,
 }
 
+/// Also what a caller on the host posts to the shim's management server.
+#[derive(Serialize, Deserialize, PartialEq, Clone, Default, Debug)]
+pub struct UpdateStorageTlsRequest {
+    #[serde(default)]
+    pub cert: String,
+    #[serde(default)]
+    pub ca: String,
+}
+
 // ResizeVolumeRequest is also the common struct for serialization and deserialization with json
 // between shim-client HTTP calls to the shim-mgmt-server
 #[derive(Serialize, Deserialize, PartialEq, Clone, Default, Debug)]

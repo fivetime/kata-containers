@@ -179,8 +179,7 @@ mod tests {
                 address: "192.0.2.7".to_string(),
                 mask: "24".to_string(),
                 ..Default::default()
-            }]
-            .into(),
+            }],
             ..Default::default()
         };
         storage
