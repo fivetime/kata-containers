@@ -37,7 +37,7 @@ pub struct ContainerInner {
     pub(crate) live_growth: HashMap<String, super::live_volume_growth::PendingGrowth>,
     pub(crate) live_volumes: HashMap<String, super::live_volume::PendingVolume>,
     pub(crate) linux_resources: Option<LinuxResources>,
-    removed_from_agent: bool,
+    pub(super) removed_from_agent: bool,
 }
 
 impl ContainerInner {
@@ -467,16 +467,20 @@ impl ContainerInner {
 
 #[cfg(test)]
 mod tests {
+    use super::super::process::remove_from_guest;
     use super::*;
     use agent::types::SetPolicyRequest;
     use async_trait::async_trait;
+    use containerd_shim_protos::ttrpc;
     use hypervisor::qemu::Qemu;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
     #[derive(Default)]
     struct FakeAgent {
         removed: AtomicUsize,
         remove_failures: usize,
+        remove_timeouts: usize,
     }
 
     #[async_trait]
@@ -511,8 +515,19 @@ mod tests {
     #[async_trait]
     impl Agent for FakeAgent {
         async fn remove_container(&self, _: agent::RemoveContainerRequest) -> Result<agent::Empty> {
-            if self.removed.fetch_add(1, Ordering::SeqCst) < self.remove_failures {
+            let before = self.removed.fetch_add(1, Ordering::SeqCst);
+            if before < self.remove_failures {
                 return Err(anyhow!("injected remove container failure"));
+            }
+            if before < self.remove_timeouts {
+                let mut status = ttrpc::Status::new();
+                status.set_code(ttrpc::Code::DEADLINE_EXCEEDED);
+                // Either side may be the first to notice.
+                return Err(if before.is_multiple_of(2) {
+                    ttrpc::Error::Others("Receive packet timeout Elapsed(())".to_string()).into()
+                } else {
+                    ttrpc::Error::RpcStatus(status).into()
+                });
             }
             Ok(agent::Empty::new())
         }
@@ -884,6 +899,26 @@ mod tests {
         assert_eq!(volume.cleanups(), 1);
         assert_eq!(rootfs.cleanups(), 1);
         assert_eq!(agent.removed.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn the_guest_is_given_time_to_release_a_container() {
+        for (remove_timeouts, remove_failures, limit, removed, requests) in [
+            (0, 0, 60, true, 1),
+            (3, 0, 60, true, 4),
+            // Over the limit, or an agent that is gone: nothing to wait for.
+            (3, 0, 0, false, 1),
+            (0, 1, 60, false, 1),
+        ] {
+            let agent = FakeAgent {
+                remove_failures,
+                remove_timeouts,
+                ..Default::default()
+            };
+            let limit = Duration::from_secs(limit);
+            assert_eq!(remove_from_guest(&agent, CID, &sl!(), limit).await, removed);
+            assert_eq!(agent.removed.load(Ordering::SeqCst), requests);
+        }
     }
 
     #[tokio::test]

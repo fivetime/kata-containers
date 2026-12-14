@@ -100,13 +100,13 @@ jobs:
               # With musl, as the shim is built: its constants are not those of glibc.
               cargo test --target x86_64-unknown-linux-musl $packages -p kata-sys-util --lib -- \
                 volume kubelet_sub_path test_update_block_device shim_mgmt trans convert \
-                network qmp sandbox open_path hybrid_vsock vmm_jail ch::migration
+                network qmp sandbox open_path hybrid_vsock vmm_jail ch::migration container_manager
               cd ../agent
               make src/version.rs
               cargo fmt -- --check
               cargo clippy --features seccomp --all-targets -- -D warnings
               cargo test --features seccomp --bin kata-agent -- \
-                storage grow set_ownership test_is_signal test_sigset test_parse_sigtimedwait
+                storage remove_container grow set_ownership test_is_signal test_sigset test_parse_sigtimedwait
               cargo test -p rustjail --lib -- test_memswap_limit_value console::tests'
 
       - name: Build

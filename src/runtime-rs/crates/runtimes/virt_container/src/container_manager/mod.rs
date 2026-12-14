@@ -33,6 +33,18 @@ fn logger_with_process(container_process: &ContainerProcess) -> slog::Logger {
     sl!().new(o!("container_id" => container_process.container_id.container_id.clone(), "exec_id" => container_process.exec_id.clone()))
 }
 
+/// Whether the agent did not answer a request by its deadline, which either
+/// side may notice first.
+fn is_agent_timeout(err: &anyhow::Error) -> bool {
+    match err.downcast_ref::<ttrpc::error::Error>() {
+        Some(ttrpc::error::Error::Others(msg)) => msg.starts_with("Receive packet timeout"),
+        Some(ttrpc::error::Error::RpcStatus(status)) => {
+            status.code() == ttrpc::Code::DEADLINE_EXCEEDED
+        }
+        _ => false,
+    }
+}
+
 /// Convert agent/ttrpc errors into typed Error enum variants.
 ///
 /// This function handles common error cases when communicating with the kata agent:

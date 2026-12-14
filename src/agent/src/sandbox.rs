@@ -240,7 +240,11 @@ impl Sandbox {
                         return Ok(false);
                     }
                     if let Some(storage) = self.storages.remove(path) {
-                        storage.device.cleanup()?;
+                        // It may take minutes. On a worker it would keep the
+                        // agent from answering anything, health checks too.
+                        tokio::task::spawn_blocking(move || storage.device.cleanup())
+                            .await
+                            .context("clean up storage")??;
                     }
                     Ok(true)
                 } else {

@@ -474,21 +474,29 @@ impl AgentService {
         let cid = req.container_id;
         kata_sys_util::validate::verify_id(&cid)?;
 
-        let mut sandbox = self.sandbox.lock().await;
-        sandbox.bind_watcher.remove_container(&cid).await;
-        // Creation can fail before registration but after recording guest resources.
-        // Repeated removal must also tolerate an already removed container.
-        if let Some(container) = sandbox.get_container(&cid) {
-            container.destroy().await?;
-        } else {
-            warn!(
-                sl(),
-                "container is not registered, cleaning up remaining resources";
-                "container_id" => &cid,
-            );
-        }
-        remove_container_resources(&mut sandbox, &cid).await?;
-        Ok(())
+        // Unmounting writes back what the container has written, and may take
+        // longer than the request. The server drops the handler then, so leave
+        // the work to a task: it keeps the sandbox locked, and who asks again
+        // gets no answer before the storage is released.
+        let sandbox = self.sandbox.clone();
+        tokio::spawn(async move {
+            let mut sandbox = sandbox.lock().await;
+            sandbox.bind_watcher.remove_container(&cid).await;
+            // Creation can fail before registration but after recording guest resources.
+            // Repeated removal must also tolerate an already removed container.
+            if let Some(container) = sandbox.get_container(&cid) {
+                container.destroy().await?;
+            } else {
+                warn!(
+                    sl(),
+                    "container is not registered, cleaning up remaining resources";
+                    "container_id" => &cid,
+                );
+            }
+            remove_container_resources(&mut sandbox, &cid).await
+        })
+        .await
+        .context("remove container")?
     }
 
     #[instrument]
@@ -3178,6 +3186,62 @@ mod tests {
             .unwrap(),
             dir,
         )
+    }
+
+    /// A volume with much to write back.
+    struct SlowStorage {
+        released: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl kata_types::mount::StorageDevice for SlowStorage {
+        fn path(&self) -> Option<&str> {
+            None
+        }
+
+        fn cleanup(&self) -> Result<()> {
+            std::thread::sleep(std::time::Duration::from_millis(600));
+            self.released
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    // One worker, as in a guest with one CPU.
+    #[tokio::test]
+    async fn slow_storage_outlives_the_request_and_blocks_no_other() {
+        let logger = slog::Logger::root(slog::Discard, o!());
+        let mut sandbox = Sandbox::new(&logger).unwrap();
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        sandbox.add_sandbox_storage("/test/slow", false).await;
+        let device = SlowStorage {
+            released: released.clone(),
+        };
+        assert!(sandbox
+            .update_sandbox_storage("/test/slow", Arc::new(device))
+            .is_ok());
+        sandbox
+            .container_mounts
+            .insert("slow".to_string(), vec!["/test/slow".to_string()]);
+        let agent_service = AgentService {
+            sandbox: Arc::new(Mutex::new(sandbox)),
+            init_mode: true,
+            oma: None,
+        };
+        let remove = || {
+            agent_service.do_remove_container(protocols::agent::RemoveContainerRequest {
+                container_id: "slow".to_string(),
+                ..Default::default()
+            })
+        };
+
+        // The request is dropped at its deadline, on time.
+        let deadline = std::time::Duration::from_millis(100);
+        assert!(tokio::time::timeout(deadline, remove()).await.is_err());
+        assert!(!released.load(std::sync::atomic::Ordering::SeqCst));
+
+        // The next one is not answered before the storage is released.
+        remove().await.unwrap();
+        assert!(released.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     #[tokio::test]

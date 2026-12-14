@@ -5,19 +5,26 @@
 //
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 use std::{fs::File, os::unix::fs::OpenOptionsExt, sync::Arc};
 
 use agent::Agent;
 use anyhow::{Context, Result};
 use awaitgroup::{WaitGroup, Worker as WaitGroupWorker};
-use common::types::{ContainerProcess, ProcessExitStatus, ProcessStateInfo, ProcessStatus, PID};
+use common::types::{
+    ContainerProcess, ProcessExitStatus, ProcessStateInfo, ProcessStatus, ProcessType, PID,
+};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{watch, RwLock};
 
 use super::container::Container;
 use super::io::{BinaryLogger, ContainerIo, PassfdIo, ShimIo};
-use super::logger_with_process;
+use super::{is_agent_timeout, logger_with_process};
 use crate::UNKNOWN_EXIT_STATUS;
+
+/// How long an exited container may take to write back its volumes. After that
+/// the volume is taken for dead, and the sandbox must not stay for ever.
+const GUEST_REMOVAL_LIMIT: Duration = Duration::from_secs(600);
 
 pub type ProcessWatcher = (
     Option<watch::Receiver<bool>>,
@@ -222,6 +229,8 @@ impl Process {
                 }
             };
 
+            release_guest(&containers, &agent, &process, &logger).await;
+
             let containers = containers.read().await;
             let container_id = &process.container_id.container_id;
             if let Some(c) = containers.get(container_id) {
@@ -408,6 +417,8 @@ impl Process {
                 }
             };
 
+            release_guest(&containers, &agent, &process, &logger).await;
+
             let containers = containers.read().await;
             let container_id = &process.container_id.container_id;
             if let Some(c) = containers.get(container_id) {
@@ -485,6 +496,66 @@ impl Process {
     }
 }
 
+/// Have the guest remove a container that has exited, which unmounts its
+/// volumes. This is before anything is locked for the clean-up, as it can take
+/// long: what was written is written back, at the pace of the volume. The exit
+/// is not told before, because the VM may be stopped then.
+async fn release_guest(
+    containers: &RwLock<HashMap<String, Container>>,
+    agent: &Arc<dyn Agent>,
+    process: &ContainerProcess,
+    logger: &slog::Logger,
+) {
+    if process.process_type != ProcessType::Container {
+        return;
+    }
+    let cid = &process.container_id.container_id;
+    match containers.read().await.get(cid) {
+        Some(c) => c.copy_termination_log().await,
+        None => return,
+    }
+    if remove_from_guest(agent.as_ref(), cid, logger, GUEST_REMOVAL_LIMIT).await {
+        if let Some(c) = containers.read().await.get(cid) {
+            c.set_removed_from_agent().await;
+        }
+    }
+}
+
+/// Ask until the guest has removed the container; each request has a deadline
+/// of its own. An agent that does not answer at all is for the health check.
+pub(super) async fn remove_from_guest(
+    agent: &dyn Agent,
+    cid: &str,
+    logger: &slog::Logger,
+    limit: Duration,
+) -> bool {
+    let start = Instant::now();
+    loop {
+        let req = agent::RemoveContainerRequest {
+            container_id: cid.to_string(),
+        };
+        match agent.remove_container(req).await {
+            Ok(_) => return true,
+            Err(err) if !is_agent_timeout(&err) => {
+                warn!(logger, "agent remove container failed: {err}");
+                return false;
+            }
+            Err(_) if start.elapsed() >= limit => {
+                error!(
+                    logger,
+                    "the guest did not release the container within {limit:?}, data may be lost"
+                );
+                return false;
+            }
+            Err(_) => warn!(
+                logger,
+                "the guest is still releasing the container after {:?}",
+                start.elapsed()
+            ),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::is_binary_stdio;
@@ -501,7 +572,6 @@ mod tests {
     #[tokio::test]
     async fn test_passfd_io_wait_agent_error() {
         use super::*;
-        use std::time::Duration;
 
         let container_process = ContainerProcess::new("container", "").unwrap();
         let mut process = Process::new(&container_process, 0, "", None, None, None, false);

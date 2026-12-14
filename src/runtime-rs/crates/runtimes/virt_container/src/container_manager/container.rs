@@ -5,6 +5,7 @@
 //
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use agent::Agent;
@@ -56,6 +57,7 @@ pub struct Container {
     resource_manager: Arc<ResourceManager>,
     logger: slog::Logger,
     pub(crate) passfd_listener_addr: Option<(String, u32)>,
+    termination_log_copied: AtomicBool,
 }
 
 fn process_uses_passfd_io(inner: &ContainerInner, process: &ContainerProcess) -> Result<bool> {
@@ -112,6 +114,7 @@ impl Container {
             resource_manager,
             logger,
             passfd_listener_addr,
+            termination_log_copied: AtomicBool::new(false),
         })
     }
 
@@ -687,6 +690,10 @@ impl Container {
         stopped
     }
 
+    pub(crate) async fn set_removed_from_agent(&self) {
+        self.inner.write().await.removed_from_agent = true;
+    }
+
     pub async fn finish_cleanup(&self) -> Result<()> {
         let mut inner = self.inner.write().await;
         if inner.init_process.get_status().await != ProcessStatus::Stopped
@@ -706,7 +713,11 @@ impl Container {
             .context("clean up container")
     }
 
-    async fn copy_termination_log(&self) {
+    /// Once, as the guest has it only until the container is removed there.
+    pub(crate) async fn copy_termination_log(&self) {
+        if self.termination_log_copied.swap(true, Ordering::AcqRel) {
+            return;
+        }
         let toml_config = self.resource_manager.config().await;
         let shared_fs = toml_config
             .hypervisor
