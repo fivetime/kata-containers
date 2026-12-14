@@ -20,6 +20,7 @@ use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt}
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
+use kata_sys_util::fs::open_path;
 
 use crate::utils::clear_cloexec;
 
@@ -547,17 +548,12 @@ pub struct VmmTree {
 impl VmmTree {
     /// `pid` is a VMM that was started and not yet waited for.
     pub fn new(pid: u32, user: &VmmUser) -> Result<Self> {
-        let open = |name: &str, flags: libc::c_int| {
-            let path = format!("/proc/{pid}/{name}");
-            OpenOptions::new()
-                .read(true)
-                .custom_flags(flags | libc::O_CLOEXEC)
-                .open(&path)
-                .with_context(|| format!("vmm_jail: open {path}"))
-        };
+        let root = format!("/proc/{pid}/root");
+        let mounts = format!("/proc/{pid}/ns/mnt");
         Ok(Self {
-            root: open("root", libc::O_PATH | libc::O_DIRECTORY)?,
-            mounts: open("ns/mnt", 0)?,
+            root: open_path(&root, libc::O_DIRECTORY)
+                .with_context(|| format!("vmm_jail: open {root}"))?,
+            mounts: File::open(&mounts).with_context(|| format!("vmm_jail: open {mounts}"))?,
             user: user.id(),
         })
     }
@@ -760,10 +756,7 @@ pub struct VmmSocket(File);
 
 impl VmmSocket {
     pub fn open(path: &Path) -> io::Result<Self> {
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(path)?;
+        let file = open_path(path, libc::O_NOFOLLOW)?;
         if !file.metadata()?.file_type().is_socket() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,

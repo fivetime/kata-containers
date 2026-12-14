@@ -84,9 +84,10 @@ jobs:
               packages="-p agent -p ch-config -p hypervisor -p resource -p runtimes -p virt_container"
               cargo fmt $packages -- --check
               cargo clippy $packages --all-targets -- -D warnings
-              cargo test $packages --lib -- \
+              # With musl, as the shim is built: its constants are not those of glibc.
+              cargo test --target x86_64-unknown-linux-musl $packages -p kata-sys-util --lib -- \
                 volume kubelet_sub_path test_update_block_device shim_mgmt trans convert \
-                network qmp sandbox
+                network qmp sandbox open_path hybrid_vsock vmm_jail
               cd ../agent
               make src/version.rs
               cargo fmt -- --check

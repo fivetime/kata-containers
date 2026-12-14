@@ -83,12 +83,8 @@ impl Sock for HybridVsock {
 /// is connected to, never one a link names.
 async fn connect_socket(path: &str) -> std::io::Result<UnixStream> {
     use std::os::fd::AsRawFd;
-    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
-    let flags = nix::fcntl::OFlag::O_PATH | nix::fcntl::OFlag::O_NOFOLLOW;
-    let socket = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(flags.bits())
-        .open(path)?;
+    use std::os::unix::fs::FileTypeExt;
+    let socket = kata_sys_util::fs::open_path(path, nix::libc::O_NOFOLLOW)?;
     if !socket.metadata()?.file_type().is_socket() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,

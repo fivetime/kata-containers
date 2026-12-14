@@ -44,6 +44,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "kata-sys-util",
  "kata-types",
  "logging",
  "nix 0.31.3",

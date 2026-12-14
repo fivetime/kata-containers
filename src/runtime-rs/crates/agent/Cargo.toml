@@ -21,6 +21,7 @@ ttrpc = { workspace = true }
 url = { workspace = true }
 
 # Local dependencies
+kata-sys-util = { workspace = true }
 kata-types = { workspace = true }
 logging = { workspace = true }
 protocols = { features = ["async"], workspace = true }

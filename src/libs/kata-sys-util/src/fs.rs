@@ -4,10 +4,11 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-use std::ffi::OsString;
+use std::ffi::{CString, OsString};
 use std::fs::{self, File};
 use std::io::{Error, Result};
-use std::os::unix::io::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::path::Path;
 use std::process::Command;
 
@@ -36,6 +37,22 @@ pub(crate) fn has_fs_magic(path: &Path, magic: FsType) -> bool {
 const FUSE_SUPER_MAGIC: FsType = 0x65735546;
 // from linux.git/include/uapi/linux/magic.h
 const OVERLAYFS_SUPER_MAGIC: FsType = 0x794c7630;
+
+/// Opens `path` with O_PATH and `flags`: a handle on the name's file, which is
+/// itself not opened.
+///
+/// Not `OpenOptions::custom_flags(O_PATH)`: std takes O_ACCMODE out of the
+/// custom flags, and musl counts O_PATH (its O_SEARCH) in O_ACCMODE. What is
+/// built with musl then opens the file for reading, without a word.
+pub fn open_path<P: AsRef<Path>>(path: P, flags: libc::c_int) -> Result<File> {
+    let path = CString::new(path.as_ref().as_os_str().as_bytes())?;
+    let flags = libc::O_PATH | libc::O_CLOEXEC | flags;
+    let fd = unsafe { libc::open(path.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
 
 /// Get the basename of the canonicalized path
 pub fn get_base_name<P: AsRef<Path>>(src: P) -> Result<OsString> {
@@ -176,6 +193,23 @@ fn do_reflink_copy(src: File, dst: File) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A socket cannot be opened, only named: what comes back with O_PATH lost
+    // is ENXIO.
+    #[test]
+    fn open_path_does_not_open_the_file() {
+        use std::os::unix::fs::FileTypeExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("socket");
+        let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let file = open_path(&path, 0).unwrap();
+        assert!(file.metadata().unwrap().file_type().is_socket());
+
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        let file = open_path(&link, libc::O_NOFOLLOW).unwrap();
+        assert!(file.metadata().unwrap().file_type().is_symlink());
+    }
 
     #[test]
     fn test_get_base_name() {
