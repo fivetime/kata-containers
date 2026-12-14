@@ -73,10 +73,11 @@ jobs:
           docker build --build-arg RUST_VERSION="$rust" -t kata-fork-build .github/fork
           mkdir -p out cargo
 
-      # The tests of what the branch changes. They mount file systems.
+      # The tests of what the branch changes. They mount file systems, and map
+      # the owner of files in /tmp, which an overlay cannot do: hence a volume.
       - name: Test
         run: |
-          docker run --rm --privileged -v "$PWD:/src" -v "$PWD/cargo:/cargo" \
+          docker run --rm --privileged -v /tmp -v "$PWD:/src" -v "$PWD/cargo:/cargo" \
             -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/cargo/test -w /src/src/runtime-rs \
             kata-fork-build bash -exc '
               git config --global --add safe.directory /src
