@@ -33,7 +33,7 @@ use resource::{
 use tokio::sync::RwLock;
 
 use super::{
-    process::{Process, ProcessWatcher},
+    process::{Process, ProcessWatcher, StateReader},
     ContainerInner,
 };
 use crate::container_manager::{is_termination_signal, logger_with_process};
@@ -53,6 +53,7 @@ pub struct Container {
     config: ContainerConfig,
     spec: oci::Spec,
     inner: Arc<RwLock<ContainerInner>>,
+    init_state: StateReader,
     agent: Arc<dyn Agent>,
     resource_manager: Arc<ResourceManager>,
     logger: slog::Logger,
@@ -104,6 +105,7 @@ impl Container {
             container_id,
             config,
             spec,
+            init_state: init_process.state_reader(),
             inner: Arc::new(RwLock::new(ContainerInner::new(
                 agent.clone(),
                 init_process,
@@ -536,10 +538,12 @@ impl Container {
         &self,
         container_process: &ContainerProcess,
     ) -> Result<ProcessStateInfo> {
-        let inner = self.inner.read().await;
         match container_process.process_type {
-            ProcessType::Container => inner.init_process.state().await,
+            // containerd asks for it to list its tasks, those of all sandboxes
+            // at once: none of them may keep it waiting.
+            ProcessType::Container => Ok(self.init_state.state().await),
             ProcessType::Exec => {
+                let inner = self.inner.read().await;
                 let exec = inner
                     .exec_processes
                     .get(&container_process.exec_id)

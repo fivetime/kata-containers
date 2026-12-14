@@ -106,6 +106,28 @@ fn is_binary_stdio(value: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Reads the state of a process without what locks the process: a request to
+/// the agent can hold that for as long as the agent does not answer.
+#[derive(Clone)]
+pub struct StateReader {
+    /// What never changes of it.
+    info: ProcessStateInfo,
+    status: Arc<RwLock<ProcessStatus>>,
+    exit_status: Arc<RwLock<ProcessExitStatus>>,
+}
+
+impl StateReader {
+    pub async fn state(&self) -> ProcessStateInfo {
+        let exit_status = self.exit_status.read().await;
+        ProcessStateInfo {
+            status: *self.status.read().await,
+            exit_status: exit_status.exit_code,
+            exited_at: exit_status.exit_time,
+            ..self.info.clone()
+        }
+    }
+}
+
 impl Process {
     pub fn new(
         process: &ContainerProcess,
@@ -453,21 +475,28 @@ impl Process {
         Ok((self.exit_watcher_rx.clone(), self.exit_status.clone()))
     }
 
+    pub fn state_reader(&self) -> StateReader {
+        StateReader {
+            info: ProcessStateInfo {
+                container_id: self.process.container_id.container_id.clone(),
+                exec_id: self.process.exec_id.clone(),
+                pid: PID { pid: self.pid },
+                bundle: self.bundle.clone(),
+                stdin: self.stdin.clone(),
+                stdout: self.stdout.clone(),
+                stderr: self.stderr.clone(),
+                terminal: self.terminal,
+                status: ProcessStatus::Unknown,
+                exit_status: 0,
+                exited_at: None,
+            },
+            status: self.status.clone(),
+            exit_status: self.exit_status.clone(),
+        }
+    }
+
     pub async fn state(&self) -> Result<ProcessStateInfo> {
-        let exit_status = self.exit_status.read().await;
-        Ok(ProcessStateInfo {
-            container_id: self.process.container_id.container_id.clone(),
-            exec_id: self.process.exec_id.clone(),
-            pid: PID { pid: self.pid },
-            bundle: self.bundle.clone(),
-            stdin: self.stdin.clone(),
-            stdout: self.stdout.clone(),
-            stderr: self.stderr.clone(),
-            terminal: self.terminal,
-            status: self.get_status().await,
-            exit_status: exit_status.exit_code,
-            exited_at: exit_status.exit_time,
-        })
+        Ok(self.state_reader().state().await)
     }
 
     pub async fn stop(&mut self) {
@@ -567,6 +596,34 @@ mod tests {
         ));
         assert!(!is_binary_stdio("/run/containerd/io/stdout"));
         assert!(!is_binary_stdio("file:///run/container.log"));
+    }
+
+    #[tokio::test]
+    async fn the_state_is_read_while_the_process_is_locked() {
+        use super::*;
+
+        let process = ContainerProcess::new("container", "").unwrap();
+        let process = Process::new(&process, 7, "/b", None, None, None, true);
+        let reader = process.state_reader();
+        let process = RwLock::new(process);
+
+        // As an exec or a kill does while the agent has not answered.
+        let locked = process.write().await;
+        assert_eq!(reader.state().await.status, ProcessStatus::Created);
+        locked.set_status(ProcessStatus::Running).await;
+        let state = reader.state().await;
+        assert_eq!(state.status, ProcessStatus::Running);
+        assert_eq!((state.pid.pid, state.bundle.as_str()), (7, "/b"));
+        assert!(state.terminal && state.exited_at.is_none());
+
+        locked.exit_status.write().await.update_exit_code(3);
+        locked.set_status(ProcessStatus::Stopped).await;
+        let state = reader.state().await;
+        assert_eq!(
+            (state.status, state.exit_status),
+            (ProcessStatus::Stopped, 3)
+        );
+        assert!(state.exited_at.is_some());
     }
 
     #[tokio::test]
