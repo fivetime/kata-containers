@@ -15,9 +15,10 @@ use tokio::sync::RwLock;
 
 use crate::volume::{
     direct_volumes::{
-        get_direct_volume_path, guest_volume, rawblock_volume, spdk_volume, vfio_volume,
-        volume_mount_info, KATA_DIRECT_VOLUME_TYPE, KATA_SPDK_VOLUME_TYPE, KATA_SPOOL_VOLUME_TYPE,
-        KATA_TMPFS_VOLUME_TYPE, KATA_VFIO_VOLUME_TYPE,
+        get_direct_volume_path, guest_volume, kubelet_sub_path::KubeletSubPath, rawblock_volume,
+        spdk_volume, vfio_volume, volume_mount_info, KATA_DIRECT_VOLUME_TYPE,
+        KATA_SPDK_VOLUME_TYPE, KATA_SPOOL_VOLUME_TYPE, KATA_TMPFS_VOLUME_TYPE,
+        KATA_VFIO_VOLUME_TYPE,
     },
     utils::KATA_MOUNT_BIND_TYPE,
     Volume,
@@ -50,7 +51,10 @@ pub(crate) async fn handle_direct_volume(
     // If the source is not in the path with error kind *NotFound*, we ignore the error
     // and we treat it as block volume with oci Mount.type *bind*. Just fill in the block
     // volume info in the DirectVolumeMountInfo
-    let mount_info: DirectVolumeMountInfo = match volume_mount_info(&get_mount_path(m.source())) {
+    let source = get_mount_path(m.source());
+    let sub_path = KubeletSubPath::parse(&source);
+    let volume_path = sub_path.as_ref().map_or(&source, |s| &s.volume_path);
+    let mut mount_info: DirectVolumeMountInfo = match volume_mount_info(volume_path) {
         Ok(mount_info) => mount_info,
         Err(e) => {
             // First, We need filter the non-io::ErrorKind.
@@ -77,6 +81,12 @@ pub(crate) async fn handle_direct_volume(
             return Ok(None);
         }
     };
+
+    if let Some(sub_path) = sub_path {
+        let sub_path = sub_path.resolve(&source).context("sub path of a volume")?;
+        guest_volume::set_sub_path(&mut mount_info, sub_path)
+            .with_context(|| format!("sub path mount {source}"))?;
+    }
 
     let direct_volume: Arc<dyn Volume> = match to_volume_type(mount_info.volume_type.as_str()) {
         DirectVolumeType::RawBlock => Arc::new(
@@ -119,7 +129,9 @@ pub(crate) fn is_direct_volume(m: &oci::Mount) -> Result<bool> {
         return Ok(false);
     }
 
-    match get_direct_volume_path(get_mount_path(m.source()).as_str()) {
+    let source = get_mount_path(m.source());
+    let volume_path = KubeletSubPath::parse(&source).map_or(source, |s| s.volume_path);
+    match get_direct_volume_path(&volume_path) {
         Ok(directvol_path) => {
             let fstat = stat::stat(directvol_path.as_str())
                 .context(format!("stat mount source {directvol_path} failed."))?;

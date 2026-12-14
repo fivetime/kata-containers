@@ -15,9 +15,7 @@ use protocols::agent::Storage;
 use safe_path::{PinnedPathBuf, ScopedDirBuilder};
 use tracing::instrument;
 
-use crate::storage::{
-    common_storage_handler, new_device, parse_options, StorageContext, StorageHandler,
-};
+use crate::storage::{common_storage_handler, new_device, StorageContext, StorageHandler};
 
 /// Binds a directory or file inside a volume that is already mounted.
 ///
@@ -40,10 +38,7 @@ impl StorageHandler for SubPathHandler {
         mut storage: Storage,
         ctx: &mut StorageContext,
     ) -> Result<Arc<dyn StorageDevice>> {
-        let options = parse_options(&storage.driver_options);
-        let sub_path = options
-            .get(KATA_VOLUME_SUB_PATH)
-            .ok_or_else(|| anyhow!("storage names no {KATA_VOLUME_SUB_PATH}"))?;
+        let sub_path = sub_path_of(&storage.driver_options)?;
         let pinned = pin_sub_path(Path::new(&storage.source), Path::new(sub_path))
             .with_context(|| format!("sub path {sub_path:?} of volume {}", storage.source))?;
 
@@ -83,6 +78,15 @@ fn pin_sub_path(volume: &Path, sub_path: &Path) -> Result<PinnedPathBuf> {
     Ok(pinned)
 }
 
+fn sub_path_of(driver_options: &[String]) -> Result<&str> {
+    // Whoever wrote the path may have put a '=' in it.
+    driver_options
+        .iter()
+        .filter_map(|option| option.split_once('='))
+        .find_map(|(key, value)| (key == KATA_VOLUME_SUB_PATH).then_some(value))
+        .ok_or_else(|| anyhow!("storage names no {KATA_VOLUME_SUB_PATH}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -97,6 +101,14 @@ mod tests {
     fn same(pinned: &PinnedPathBuf, path: &Path) -> bool {
         let (a, b) = (pinned.metadata().unwrap(), fs::metadata(path).unwrap());
         (a.dev(), a.ino()) == (b.dev(), b.ino())
+    }
+
+    #[test]
+    fn test_the_sub_path_of_a_storage() {
+        let options = |sub_path: &str| vec![format!("{KATA_VOLUME_SUB_PATH}={sub_path}")];
+        assert_eq!(sub_path_of(&options("a/b")).unwrap(), "a/b");
+        assert_eq!(sub_path_of(&options("day=1/x=")).unwrap(), "day=1/x=");
+        assert!(sub_path_of(&["other=a".to_string()]).is_err());
     }
 
     #[test]

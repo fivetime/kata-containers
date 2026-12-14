@@ -10,6 +10,7 @@ use kata_types::mount::{
 };
 
 pub mod guest_volume;
+pub(crate) mod kubelet_sub_path;
 pub mod rawblock_volume;
 pub mod spdk_volume;
 pub mod vfio_volume;

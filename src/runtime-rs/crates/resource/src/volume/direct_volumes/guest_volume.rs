@@ -56,6 +56,22 @@ pub(crate) fn is_shared_in_pod(mount_info: &DirectVolumeMountInfo) -> bool {
         .is_some_and(|v| v == "true")
 }
 
+/// Have a container mount `sub_path` of the volume instead of all of it.
+pub(crate) fn set_sub_path(mount_info: &mut DirectVolumeMountInfo, sub_path: String) -> Result<()> {
+    if !is_shared_in_pod(mount_info) {
+        return Err(anyhow!(
+            "a sub path needs a direct volume with {METADATA_SHARED_IN_POD}"
+        ));
+    }
+    if mount_info.metadata.contains_key(METADATA_SUB_PATH) {
+        return Err(anyhow!("the volume has a {METADATA_SUB_PATH} already"));
+    }
+    mount_info
+        .metadata
+        .insert(METADATA_SUB_PATH.to_string(), sub_path);
+    Ok(())
+}
+
 fn fs_group(mount_info: &DirectVolumeMountInfo) -> Result<Option<FSGroup>> {
     let Some(gid) = mount_info.metadata.get(METADATA_FS_GROUP) else {
         return Ok(None);
@@ -257,6 +273,19 @@ mod tests {
             vec!["rbind".to_string(), "ro".to_string()]
         );
         assert_eq!(a.mount.source(), b.mount.source());
+    }
+
+    #[test]
+    fn test_set_sub_path() {
+        let mut i = info(&[(METADATA_SHARED_IN_POD, "true")]);
+        set_sub_path(&mut i, "day=1/x".to_string()).unwrap();
+        let v = GuestTmpfsVolume::new(&mount(&[]), &i).unwrap();
+        assert_eq!(v.storages[1].driver_options, vec!["sub_path=day=1/x"]);
+
+        // Only one of the two can be meant.
+        assert!(set_sub_path(&mut i, "y".to_string()).is_err());
+        // Such a volume is mounted by each container for itself, as a whole.
+        assert!(set_sub_path(&mut info(&[]), "y".to_string()).is_err());
     }
 
     #[test]
