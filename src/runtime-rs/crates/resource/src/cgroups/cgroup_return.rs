@@ -64,7 +64,7 @@ fn open_procs(path: &Path) -> io::Result<File> {
         return Err(Error::last_os_error());
     }
     // SAFETY: successful fstatfs initialized stat above.
-    if unsafe { stat.assume_init() }.f_type != libc::CGROUP2_SUPER_MAGIC {
+    if unsafe { stat.assume_init() }.f_type as u64 != libc::CGROUP2_SUPER_MAGIC as u64 {
         return Err(Error::other("original cgroup descriptor is not cgroup2"));
     }
     Ok(procs)

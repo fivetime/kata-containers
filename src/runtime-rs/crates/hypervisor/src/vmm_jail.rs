@@ -37,6 +37,9 @@ const USER_BASE: u32 = 2_100_000_000;
 const USER_COUNT: u32 = 65_536;
 const USER_DIR: &str = "/run/kata-vmm-users";
 
+/// Of linux/mount.h; libc does not have it for musl.
+const MOVE_MOUNT_F_EMPTY_PATH: libc::c_uint = 0x4;
+
 /// A host user no other VMM of this host has. Its lock file is locked by the
 /// shim and, through the inherited descriptor, by the VMM: the user is free
 /// again only when both have ended, however they ended.
@@ -740,7 +743,7 @@ fn attach_mount(mounts: &File, mount: &OwnedFd, path: &str) -> Result<()> {
                         c_str!(""),
                         libc::AT_FDCWD,
                         target.as_ptr(),
-                        libc::MOVE_MOUNT_F_EMPTY_PATH,
+                        MOVE_MOUNT_F_EMPTY_PATH,
                     ))
                     .context("move_mount")?;
                 }

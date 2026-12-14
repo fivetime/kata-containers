@@ -76,7 +76,7 @@ fn check_fs(file: &File) -> io::Result<()> {
         return Err(Error::last_os_error());
     }
     // SAFETY: successful fstatfs initialized the structure.
-    if unsafe { stat.assume_init() }.f_type != libc::CGROUP2_SUPER_MAGIC {
+    if unsafe { stat.assume_init() }.f_type as u64 != libc::CGROUP2_SUPER_MAGIC as u64 {
         return Err(Error::other("retained target is not cgroup2"));
     }
     Ok(())
