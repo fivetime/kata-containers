@@ -1,6 +1,6 @@
 # Builds what this fork changes of Kata Containers: the Rust shim, the guest
-# agent, and the guest image of the release with that agent in it. Not an
-# upstream workflow.
+# agent, the guest kernel, and the guest image of the release with that agent
+# and tlshd in it. Not an upstream workflow.
 name: fork | build
 
 on:
@@ -16,8 +16,49 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  kernel:
+    name: guest kernel
+    if: ${{ github.repository == 'fivetime/kata-containers' }}
+    runs-on: self-hosted
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+
+      # With the options install_kernel of kata-deploy-binaries.sh has for x86_64.
+      - name: Build
+        run: |
+          cp ci/install_yq.sh tools/packaging/static-build/kernel/
+          docker build -t kata-fork-kernel tools/packaging/static-build/kernel
+          version=$(sed -n '/^  kernel:/,/version:/s/.*version: "\(.*\)"/\1/p' versions.yaml)
+          docker run --rm -v "$PWD:/src" -w /src -e VERSION="$version" \
+            -e DESTDIR=/src/kernel-out -e PREFIX=/opt/kata kata-fork-kernel bash -exc '
+              git config --global --add safe.directory /src
+              for step in setup build install; do
+                tools/packaging/kernel/build-kernel.sh -a x86_64 -x -m -f -v "$VERSION" $step
+              done
+              for option in NFS_V4_2 TLS; do grep "^CONFIG_$option=y" kata-linux-*/.config; done
+              mkdir /src/out
+              cp -L kernel-out/opt/kata/share/kata-containers/vmlinux.container /src/out/vmlinux
+              cp -L kernel-out/opt/kata/share/kata-containers/vmlinuz.container /src/out/vmlinuz
+              cp kata-linux-*/.config /src/out/kernel.config'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kernel
+          path: out/
+          if-no-files-found: error
+          retention-days: 7
+
+      # The container writes as root.
+      - name: Clean up
+        if: always()
+        run: docker run --rm -v "$PWD:/src" -w /src kata-fork-kernel bash -c 'rm -rf kernel-out out kata-linux-*'
+
   build:
     name: test, build and publish
+    needs: kernel
     if: ${{ github.repository == 'fivetime/kata-containers' }}
     runs-on: self-hosted
     timeout-minutes: 120
@@ -44,13 +85,14 @@ jobs:
               cargo fmt $packages -- --check
               cargo clippy $packages --all-targets -- -D warnings
               cargo test $packages --lib -- \
-                volume kubelet_sub_path test_update_block_device shim_mgmt trans convert
+                volume kubelet_sub_path test_update_block_device shim_mgmt trans convert \
+                network qmp sandbox
               cd ../agent
               make src/version.rs
               cargo fmt -- --check
               cargo clippy --features seccomp --all-targets -- -D warnings
               cargo test --features seccomp --bin kata-agent -- \
-                sub_path grow set_ownership test_is_signal test_sigset test_parse_sigtimedwait
+                storage grow set_ownership test_is_signal test_sigset test_parse_sigtimedwait
               cargo test -p rustjail --lib -- test_memswap_limit_value console::tests'
 
       - name: Build
@@ -67,18 +109,24 @@ jobs:
               install -m 0755 /cargo/release/x86_64-unknown-linux-musl/release/containerd-shim-kata-v2 .
               strip kata-agent'
 
-      - name: Put the agent into the guest image of the release
+      - uses: actions/download-artifact@v4
+        with:
+          name: kernel
+          path: out/
+
+      - name: Put the agent and tlshd into the guest image of the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           version=$(cat VERSION)
           gh release download "$version" -R kata-containers/kata-containers \
             -p "kata-static-$version-amd64.tar.zst" -D release
+          docker build -f .github/fork/Dockerfile.tlshd -o type=local,dest=release/tlshd .github/fork
           docker run --rm -v "$PWD:/src" -w /src kata-fork-build bash -exc '
             tar --zstd -xf release/*.tar.zst -C release --wildcards "*/kata-ubuntu-*.image"
             .github/fork/guest-image.sh release/opt/kata/share/kata-containers/kata-ubuntu-resolute.image \
-              out/kata-agent src/kata-opa/allow-all.rego out/kata-containers.img
-            cd out && sha256sum kata-agent containerd-shim-kata-v2 kata-containers.img | tee SHA256SUMS
+              out/kata-agent src/kata-opa/allow-all.rego release/tlshd out/kata-containers.img
+            cd out && sha256sum * | tee /tmp/sums && mv /tmp/sums SHA256SUMS
             ./containerd-shim-kata-v2 --version && ./kata-agent --version'
 
       - name: Publish
@@ -88,7 +136,7 @@ jobs:
           tag="${GITHUB_REF_NAME//\//-}-$(git rev-parse --short HEAD)"
           clh=$(sed -n '/^    cloud_hypervisor:/,/version:/s/.*version: "\(.*\)"/\1/p' versions.yaml)
           gh release create "$tag" out/* --target "$GITHUB_SHA" --title "$tag" --latest=false \
-            --notes "The Rust shim, the guest agent and the guest image of $GITHUB_REF_NAME at $GITHUB_SHA. Everything else is that of Kata Containers $(cat VERSION), except Cloud Hypervisor: $clh."
+            --notes "The Rust shim, the guest agent, the guest kernel and the guest image of $GITHUB_REF_NAME at $GITHUB_SHA. Everything else is that of Kata Containers $(cat VERSION), except Cloud Hypervisor: $clh."
 
       # The containers write as root.
       - name: Clean up

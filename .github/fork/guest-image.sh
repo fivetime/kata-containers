@@ -1,15 +1,18 @@
 #!/bin/bash
-# Put the fork's agent and its policy into the guest image of the release this
-# branch is based on. Run as root in the image of the Dockerfile next to it.
+# Put the fork's agent, its policy and what the agent needs to mount NFS over
+# TLS into the guest image of the release this branch is based on. Run as root
+# in the image of the Dockerfile next to it.
 #
-#   guest-image.sh <image of the release> <kata-agent> <policy> <new image>
+#   guest-image.sh <image of the release> <kata-agent> <policy> <tlshd> <new image>
+#
+# <tlshd> is the directory that Dockerfile.tlshd makes.
 #
 # The root file system is erofs and cannot be changed in place: it is unpacked
 # and packed again with the options of osbuilder's image_builder.sh. The
 # second partition, with the hashes for dm-verity, is left out; the image is
 # for configurations without kernel_verity_params.
 set -euo pipefail
-image=$1 agent=$2 policy=$3 new=$4
+image=$1 agent=$2 policy=$3 tlshd=$4 new=$5
 # Where image_builder.sh puts the first partition, in sectors.
 start=6144
 work=$(mktemp -d)
@@ -23,6 +26,15 @@ test "$(readlink "$work/root/etc/kata-opa/default-policy.rego")" = allow-all.reg
 install -m 0755 "$agent" "$work/root/usr/bin/kata-agent"
 install -m 0644 "$policy" "$work/root/etc/kata-opa/allow-all.rego"
 chroot "$work/root" /usr/bin/kata-agent --version
+
+# The agent starts it, there is no service. The libraries that the image has
+# already stay as they are.
+install -m 0755 "$tlshd/tlshd" "$work/root/usr/sbin/tlshd"
+for lib in "$tlshd"/lib/*; do
+	to=$work/root/usr/lib/x86_64-linux-gnu/${lib##*/}
+	[ -e "$to" ] || install -m 0644 "$lib" "$to"
+done
+chroot "$work/root" /usr/sbin/tlshd --version
 
 mkfs.erofs -zlz4hc -Enoinline_data "$work/new" "$work/root" >/dev/null
 mb=$((($(stat -c %s "$work/new") + 1048575) / 1048576))
