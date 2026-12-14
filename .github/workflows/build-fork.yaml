@@ -1,0 +1,96 @@
+# Builds what this fork changes of Kata Containers: the Rust shim, the guest
+# agent, and the guest image of the release with that agent in it. Not an
+# upstream workflow.
+name: fork | build
+
+on:
+  push:
+    branches:
+      - 'fivetime-*'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: build-fork-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: test, build and publish
+    if: ${{ github.repository == 'fivetime/kata-containers' }}
+    runs-on: self-hosted
+    timeout-minutes: 120
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Make the build image
+        run: |
+          rust=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+          docker build --build-arg RUST_VERSION="$rust" -t kata-fork-build .github/fork
+          mkdir -p out cargo
+
+      # The tests of what the branch changes. They mount file systems.
+      - name: Test
+        run: |
+          docker run --rm --privileged -v "$PWD:/src" -v "$PWD/cargo:/cargo" \
+            -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/cargo/test -w /src/src/runtime-rs \
+            kata-fork-build bash -exc '
+              git config --global --add safe.directory /src
+              make crates/shim/src/config.rs
+              packages="-p agent -p ch-config -p hypervisor -p resource -p runtimes -p virt_container"
+              cargo fmt $packages -- --check
+              cargo clippy $packages --all-targets -- -D warnings
+              cargo test $packages --lib -- \
+                volume kubelet_sub_path test_update_block_device shim_mgmt trans convert
+              cd ../agent
+              make src/version.rs
+              cargo fmt -- --check
+              cargo clippy --features seccomp --all-targets -- -D warnings
+              cargo test --features seccomp --bin kata-agent -- \
+                sub_path grow set_ownership test_is_signal test_sigset test_parse_sigtimedwait
+              cargo test -p rustjail --lib -- test_memswap_limit_value console::tests'
+
+      - name: Build
+        run: |
+          docker run --rm -v "$PWD:/src" -v "$PWD/cargo:/cargo" \
+            -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/cargo/release -w /src/src/agent \
+            kata-fork-build bash -exc '
+              git config --global --add safe.directory /src
+              make LIBC=gnu AGENT_POLICY=yes SECCOMP=yes BUILD_TYPE=release
+              cd ../runtime-rs
+              make LIBC=musl PREFIX=/opt/kata
+              cd /src/out
+              install -m 0755 /cargo/release/x86_64-unknown-linux-gnu/release/kata-agent .
+              install -m 0755 /cargo/release/x86_64-unknown-linux-musl/release/containerd-shim-kata-v2 .
+              strip kata-agent'
+
+      - name: Put the agent into the guest image of the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(cat VERSION)
+          gh release download "$version" -R kata-containers/kata-containers \
+            -p "kata-static-$version-amd64.tar.zst" -D release
+          docker run --rm -v "$PWD:/src" -w /src kata-fork-build bash -exc '
+            tar --zstd -xf release/*.tar.zst -C release --wildcards "*/kata-ubuntu-*.image"
+            .github/fork/guest-image.sh release/opt/kata/share/kata-containers/kata-ubuntu-resolute.image \
+              out/kata-agent src/kata-opa/allow-all.rego out/kata-containers.img
+            cd out && sha256sum kata-agent containerd-shim-kata-v2 kata-containers.img | tee SHA256SUMS
+            ./containerd-shim-kata-v2 --version && ./kata-agent --version'
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${GITHUB_REF_NAME//\//-}-$(git rev-parse --short HEAD)"
+          clh=$(sed -n '/^    cloud_hypervisor:/,/version:/s/.*version: "\(.*\)"/\1/p' versions.yaml)
+          gh release create "$tag" out/* --target "$GITHUB_SHA" --title "$tag" --latest=false \
+            --notes "The Rust shim, the guest agent and the guest image of $GITHUB_REF_NAME at $GITHUB_SHA. Everything else is that of Kata Containers $(cat VERSION), except Cloud Hypervisor: $clh."
+
+      # The containers write as root.
+      - name: Clean up
+        if: always()
+        run: docker run --rm -v "$PWD:/src" kata-fork-build rm -rf /src/cargo /src/release /src/out
