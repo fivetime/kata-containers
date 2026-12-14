@@ -37,6 +37,8 @@ macro_rules! c_str {
 const USER_BASE: u32 = 2_100_000_000;
 const USER_COUNT: u32 = 65_536;
 const USER_DIR: &str = "/run/kata-vmm-users";
+/// One node for every block device that is or was a disk of a VMM.
+const DISK_DIR: &str = "/run/kata-vmm-disks";
 
 /// Of linux/mount.h; libc does not have it for musl.
 const MOVE_MOUNT_F_EMPTY_PATH: libc::c_uint = 0x4;
@@ -543,11 +545,16 @@ pub struct VmmTree {
     root: File,
     mounts: File,
     user: u32,
+    disks: PathBuf,
 }
 
 impl VmmTree {
     /// `pid` is a VMM that was started and not yet waited for.
     pub fn new(pid: u32, user: &VmmUser) -> Result<Self> {
+        Self::new_in(Path::new(DISK_DIR), pid, user)
+    }
+
+    fn new_in(disks: &Path, pid: u32, user: &VmmUser) -> Result<Self> {
         let root = format!("/proc/{pid}/root");
         let mounts = format!("/proc/{pid}/ns/mnt");
         Ok(Self {
@@ -555,6 +562,7 @@ impl VmmTree {
                 .with_context(|| format!("vmm_jail: open {root}"))?,
             mounts: File::open(&mounts).with_context(|| format!("vmm_jail: open {mounts}"))?,
             user: user.id(),
+            disks: disks.to_path_buf(),
         })
     }
 
@@ -572,7 +580,7 @@ impl VmmTree {
     }
 
     /// The disk at `path` on the host, at the same path in the tree, and none
-    /// of the other disks beside it: a node for a block device, the file
+    /// of the other disks beside it: the one node of a block device, the file
     /// itself for a file.
     pub fn add_disk(&self, path: &str, readonly: bool) -> Result<()> {
         let metadata =
@@ -590,35 +598,30 @@ impl VmmTree {
                 .with_context(|| format!("vmm_jail: make the directory of {path}"))?;
         }
         self.remove_disk(path)?;
-        if kind.is_file() {
-            OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o000)
-                .open(&node)
-                .with_context(|| format!("vmm_jail: make the place of {path}"))?;
-            let mount = owned_mount(path, metadata.uid(), metadata.gid(), self.user, readonly)
-                .with_context(|| format!("vmm_jail: map the owner of {path}"))?;
-            return attach_mount(&self.mounts, &mount, path)
-                .with_context(|| format!("vmm_jail: put {path} in its place"));
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o000)
+            .open(&node)
+            .with_context(|| format!("vmm_jail: make the place of {path}"))?;
+        let mount = if kind.is_file() {
+            owned_mount(
+                Path::new(path),
+                (metadata.uid(), self.user),
+                (metadata.gid(), self.user),
+                if readonly { libc::MOUNT_ATTR_RDONLY } else { 0 } | libc::MOUNT_ATTR_NODEV,
+            )
+        } else {
+            // The VMM is the node's group and not its owner, who could change
+            // the mode. To a disk that is only to be read it is neither: a
+            // mount that is read-only does not keep a device from being written.
+            let group = if readonly { 0 } else { self.user };
+            shared_node(&self.disks, metadata.rdev())
+                .and_then(|node| owned_mount(&node, (0, 0), (0, group), 0))
         }
-        let name = path_cstring(&node)?;
-        // The VMM is the node's group and not its owner, who could change the
-        // mode of a disk that is only to be read.
-        let made = unsafe {
-            if libc::mknod(name.as_ptr(), libc::S_IFBLK, metadata.rdev()) != 0
-                || libc::lchown(name.as_ptr(), 0, self.user) != 0
-            {
-                -1
-            } else {
-                libc::chmod(name.as_ptr(), if readonly { 0o440 } else { 0o660 })
-            }
-        };
-        if made != 0 {
-            return Err(io::Error::last_os_error())
-                .with_context(|| format!("vmm_jail: make the node of {path}"));
-        }
-        Ok(())
+        .with_context(|| format!("vmm_jail: map the owner of {path}"))?;
+        attach_mount(&self.mounts, &mount, path)
+            .with_context(|| format!("vmm_jail: put {path} in its place"))
     }
 
     /// Called before the disk is unmapped: its number may be another
@@ -640,10 +643,44 @@ fn check_call(result: libc::c_long) -> io::Result<libc::c_int> {
     Ok(result as libc::c_int)
 }
 
-/// A mount of the file `path` alone in which its owner is `user`. The file
-/// keeps the owner it has on the host.
-fn owned_mount(path: &str, uid: u32, gid: u32, user: u32, readonly: bool) -> Result<OwnedFd> {
-    let name = path_cstring(Path::new(path))?;
+/// The node of the block device `device` that all VMMs of this host have.
+///
+/// Cloud Hypervisor locks its disks, and the kernel keeps such a lock with the
+/// inode of the node, not with the device: were each VMM given a node of its
+/// own, two of them could write one file system and neither would be told. The
+/// node stays when no VMM has the disk, so that there is never a second one.
+/// Others may read it, and only root gets to it other than by a VMM's tree.
+fn shared_node(directory: &Path, device: libc::dev_t) -> Result<PathBuf> {
+    match DirBuilder::new().mode(0o700).create(directory) {
+        Err(error) if error.kind() != io::ErrorKind::AlreadyExists => {
+            return Err(error).with_context(|| format!("create {directory:?}"));
+        }
+        _ => {}
+    }
+    let path = directory.join(format!("{}:{}", libc::major(device), libc::minor(device)));
+    let name = path_cstring(&path)?;
+    if unsafe { libc::mknod(name.as_ptr(), libc::S_IFBLK, device) } != 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::AlreadyExists {
+            return Err(error).with_context(|| format!("make the node {path:?}"));
+        }
+    }
+    // Also of one that is there: who made it may have died before this.
+    if unsafe { libc::chmod(name.as_ptr(), 0o664) } != 0 {
+        return Err(io::Error::last_os_error())
+            .with_context(|| format!("set the mode of {path:?}"));
+    }
+    let metadata = std::fs::symlink_metadata(&path).with_context(|| format!("look at {path:?}"))?;
+    if !metadata.file_type().is_block_device() || metadata.rdev() != device {
+        bail!("{path:?} is not the node of its device");
+    }
+    Ok(path)
+}
+
+/// A mount of the file `path` alone, in which the owner and the group are
+/// others than on the host: (there, in the mount).
+fn owned_mount(path: &Path, uid: (u32, u32), gid: (u32, u32), attributes: u64) -> Result<OwnedFd> {
+    let name = path_cstring(path)?;
     let flags = libc::OPEN_TREE_CLONE | libc::OPEN_TREE_CLOEXEC;
     let mount = unsafe {
         OwnedFd::from_raw_fd(
@@ -656,15 +693,13 @@ fn owned_mount(path: &str, uid: u32, gid: u32, user: u32, readonly: bool) -> Res
             .context("open_tree")?,
         )
     };
-    let owners = owner_map(uid, gid, user)?;
+    let owners = owner_map(uid, gid)?;
+    let set = attributes;
     let mut attributes: libc::mount_attr = unsafe { std::mem::zeroed() };
-    attributes.attr_set = libc::MOUNT_ATTR_IDMAP
-        | libc::MOUNT_ATTR_NOSUID
-        | libc::MOUNT_ATTR_NODEV
-        | libc::MOUNT_ATTR_NOEXEC;
-    if readonly {
-        attributes.attr_set |= libc::MOUNT_ATTR_RDONLY;
-    }
+    attributes.attr_set =
+        libc::MOUNT_ATTR_IDMAP | libc::MOUNT_ATTR_NOSUID | libc::MOUNT_ATTR_NOEXEC | set;
+    // /run is mounted nodev.
+    attributes.attr_clr = libc::MOUNT_ATTR_NODEV & !set;
     attributes.userns_fd = owners.as_raw_fd() as u64;
     check_call(unsafe {
         libc::syscall(
@@ -680,9 +715,9 @@ fn owned_mount(path: &str, uid: u32, gid: u32, user: u32, readonly: bool) -> Res
     Ok(mount)
 }
 
-/// A user namespace that says `uid` and `gid` are `user`. A process has to
-/// make it, and only for as long as it takes to open it.
-fn owner_map(uid: u32, gid: u32, user: u32) -> Result<File> {
+/// A user namespace that says who `uid` and `gid` are: (there, here). A
+/// process has to make it, and only for as long as it takes to open it.
+fn owner_map(uid: (u32, u32), gid: (u32, u32)) -> Result<File> {
     let mut ready = [0; 2];
     let mut done = [0; 2];
     check_call(unsafe { libc::pipe2(ready.as_mut_ptr(), libc::O_CLOEXEC) } as _).context("pipe")?;
@@ -710,10 +745,16 @@ fn owner_map(uid: u32, gid: u32, user: u32) -> Result<File> {
         File::from(ready)
             .read_exact(&mut byte)
             .context("make a user namespace")?;
-        std::fs::write(format!("/proc/{child}/uid_map"), format!("{uid} {user} 1"))
-            .context("map the user")?;
-        std::fs::write(format!("/proc/{child}/gid_map"), format!("{gid} {user} 1"))
-            .context("map the group")?;
+        std::fs::write(
+            format!("/proc/{child}/uid_map"),
+            format!("{} {} 1", uid.0, uid.1),
+        )
+        .context("map the user")?;
+        std::fs::write(
+            format!("/proc/{child}/gid_map"),
+            format!("{} {} 1", gid.0, gid.1),
+        )
+        .context("map the group")?;
         File::open(format!("/proc/{child}/ns/user")).context("open the user namespace")
     };
     let mapped = map();
@@ -999,6 +1040,7 @@ mod tests {
              (true >/x) 2>/dev/null && echo written || echo kept
              (rm -f {disk}) 2>/dev/null; [ -e {disk} ] && echo stays || echo gone
              (true >{sockets}/s) 2>/dev/null && echo sockets || echo refused
+             stat -c %d:%i {disk} 2>/dev/null || echo none
              done",
             disk = disk.display(),
             sockets = sockets.display(),
@@ -1012,20 +1054,27 @@ mod tests {
         let mut lines = BufReader::new(vmm.stdout.take().unwrap()).lines();
         let mut ask = || {
             orders.write_all(b"\n").unwrap();
-            [(); 4].map(|()| lines.next().unwrap().unwrap())
+            [(); 5].map(|()| lines.next().unwrap().unwrap())
         };
-        let tree = VmmTree::new(vmm.id(), &user).unwrap();
+        let nodes = directory.path().join("nodes");
+        let tree = VmmTree::new_in(&nodes, vmm.id(), &user).unwrap();
         let path = disk.to_str().unwrap();
-        assert_eq!(ask(), ["none", "kept", "gone", "sockets"]);
+        assert_eq!(ask()[..4], ["none", "kept", "gone", "sockets"]);
         tree.add_disk(path, false).unwrap();
         // Twice is once: an attach that is tried again.
         tree.add_disk(path, false).unwrap();
-        assert_eq!(ask(), ["disk", "kept", "stays", "sockets"]);
+        assert_eq!(ask()[..4], ["disk", "kept", "stays", "sockets"]);
+        // The locks of the VMMs meet only on one inode: whoever has this device,
+        // by whatever name and to read or to write, has the same.
+        let inode = ask()[4].clone();
+        let node = std::fs::metadata(nodes.join("7:250")).unwrap();
+        assert_eq!(inode, format!("{}:{}", node.dev(), node.ino()));
         tree.add_disk(path, true).unwrap();
-        assert_eq!(ask(), ["none", "kept", "stays", "sockets"]);
+        assert_eq!(ask()[4], inode);
+        assert_eq!(ask()[..4], ["none", "kept", "stays", "sockets"]);
         tree.remove_disk(path).unwrap();
         tree.remove_disk(path).unwrap();
-        assert_eq!(ask(), ["none", "kept", "gone", "sockets"]);
+        assert_eq!(ask()[..4], ["none", "kept", "gone", "sockets"]);
         assert!(disk.exists());
         assert!(tree.add_disk("/dev/../dev/null", false).is_err());
         assert!(tree.add_disk("/dev/null", false).is_err());
@@ -1085,7 +1134,7 @@ mod tests {
             orders.write_all(b"\n").unwrap();
             [(); 4].map(|()| lines.next().unwrap().unwrap())
         };
-        let tree = VmmTree::new(vmm.id(), &user).unwrap();
+        let tree = VmmTree::new_in(directory.path(), vmm.id(), &user).unwrap();
         tree.add_disk(path, true).unwrap();
         assert_eq!(ask(), ["host", "kept", "owned", "alone"]);
         tree.add_disk(path, false).unwrap();
