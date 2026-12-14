@@ -271,11 +271,17 @@ fn nfs_volume_id(mount_info: &DirectVolumeMountInfo) -> String {
 /// The annotation containerd gives a sandbox's spec the pod's uid in.
 const SANDBOX_UID_ANNOTATION: &str = "io.kubernetes.cri.sandbox-uid";
 
+/// What in the metadata of a sandbox's registration is for the guest's TLS
+/// client: `tls.ca`, `tls.cert` and `tls.key`, each in PEM.
+const TLS_METADATA_PREFIX: &str = "tls.";
+
 /// The exports to mount as the sandbox is created.
 ///
 /// Whoever runs the pod registers them under `/sandbox/<uid of the pod>`:
 /// the `options` of that registration are the paths of nfs volumes
-/// registered as containers will mount them.
+/// registered as containers will mount them. If its `metadata` has a client
+/// certificate, the guest presents it to the servers of exports mounted with
+/// `xprtsec=mtls`.
 pub fn sandbox_exports<S: std::hash::BuildHasher>(
     annotations: &HashMap<String, String, S>,
 ) -> Result<Vec<Storage>> {
@@ -291,6 +297,13 @@ pub fn sandbox_exports<S: std::hash::BuildHasher>(
     }
     let registered =
         volume_mount_info(&path).with_context(|| format!("read the registration {path}"))?;
+    let mut tls: Vec<String> = registered
+        .metadata
+        .iter()
+        .filter(|(key, _)| key.starts_with(TLS_METADATA_PREFIX))
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect();
+    tls.sort();
     let mut storages: Vec<Storage> = vec![];
     for volume in &registered.options {
         let mount_info =
@@ -298,7 +311,8 @@ pub fn sandbox_exports<S: std::hash::BuildHasher>(
         if mount_info.volume_type != KATA_NFS_VOLUME_TYPE {
             return Err(anyhow!("{volume} is not an nfs volume"));
         }
-        let storage = nfs_storage(&mount_info)?;
+        let mut storage = nfs_storage(&mount_info)?;
+        storage.driver_options = tls.clone();
         if !storages
             .iter()
             .any(|s| s.mount_point == storage.mount_point)
