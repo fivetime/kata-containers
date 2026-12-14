@@ -17,6 +17,7 @@ use hypervisor::{
         util::{get_host_path, DEVICE_TYPE_BLOCK, DEVICE_TYPE_CHAR},
         DeviceConfig, DeviceType,
     },
+    serial_of_by_id_path,
     utils::uses_native_ccw_bus,
     vfio_device::{is_iommufd_devices_cdev_path, is_vfio_ap_device, VfioDeviceBase},
     BlockConfigModern, BlockDeviceAio, Hypervisor, VfioConfig,
@@ -49,10 +50,23 @@ use crate::{
     network::{self, dan_config_path, Network, NetworkConfig, NetworkWithNetNsConfig},
     resource_persist::ResourceState,
     rootfs::{RootFsResource, Rootfs},
-    share_fs::{self, sandbox_bind_mounts::SandboxBindMounts, NydusShareFs, ShareFs},
+    share_fs::{
+        self, nova_shares::NovaShareDaemons, sandbox_bind_mounts::SandboxBindMounts, NydusShareFs,
+        ShareFs,
+    },
     volume::{utils::is_block_device_readonly, Volume, VolumeResource},
     ResourceConfig, ResourceUpdateOp,
 };
+
+// Nova Kata (ADR-044).
+#[derive(Clone, Copy, Debug)]
+enum NetworkStep {
+    Attach,
+    Refresh,
+    Confirm,
+    Detach,
+    Discard,
+}
 
 pub(crate) struct ResourceManagerInner {
     sid: String,
@@ -67,6 +81,10 @@ pub(crate) struct ResourceManagerInner {
     network_applied: bool,
     share_fs: Option<Arc<dyn ShareFs>>,
     nydus_share_fs: Option<Arc<dyn NydusShareFs>>,
+    nova_shares: NovaShareDaemons,
+    // Nova Kata (ADR-052): the VM receives a live migration; the guest is
+    // configured already and nothing is said to its agent.
+    incoming: bool,
 
     pub rootfs_resource: RootFsResource,
     pub volume_resource: VolumeResource,
@@ -176,6 +194,8 @@ impl ResourceManagerInner {
             network_applied: false,
             share_fs: None,
             nydus_share_fs: None,
+            nova_shares: NovaShareDaemons::default(),
+            incoming: false,
             rootfs_resource: RootFsResource::new(),
             volume_resource: VolumeResource::new(),
             cgroups_resource,
@@ -226,6 +246,16 @@ impl ResourceManagerInner {
                         self.share_fs = Some(instance.share_fs);
                         self.nydus_share_fs = instance.nydus_share_fs;
                     };
+                }
+                ResourceConfig::NovaShares(shares) => {
+                    self.nova_shares
+                        .setup(
+                            &self.toml_config.runtime.hypervisor_name,
+                            self.hypervisor.as_ref(),
+                            &self.device_manager,
+                            &shares,
+                        )
+                        .await?;
                 }
                 ResourceConfig::Network(_) => {
                     // Nothing sends the network through this batch: the
@@ -374,6 +404,129 @@ impl ResourceManagerInner {
         Ok(())
     }
 
+    // Nova Kata (ADR-044). The steps in the namespace run on a thread of
+    // their own, as handle_network's do and for its reasons.
+    fn network_step(
+        network: Arc<dyn Network>,
+        update: network::EndpointUpdate,
+        step: NetworkStep,
+    ) -> Result<Option<network::AttachedEndpoint>> {
+        thread::spawn(move || -> Result<Option<network::AttachedEndpoint>> {
+            let rt = runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            rt.block_on(async {
+                match step {
+                    NetworkStep::Attach => network.attach_endpoint(&update).await.map(Some),
+                    NetworkStep::Refresh => network.refresh().await.map(|_| None),
+                    NetworkStep::Confirm => network.confirm_endpoint(&update).await.map(|_| None),
+                    NetworkStep::Detach => {
+                        network.detach_endpoint(&update, true).await.map(|_| None)
+                    }
+                    NetworkStep::Discard => {
+                        network.detach_endpoint(&update, false).await.map(|_| None)
+                    }
+                }
+            })
+        })
+        .join()
+        .map_err(|e| anyhow!("{:?}", e))
+        .context("Couldn't join on the associated thread")?
+    }
+
+    pub async fn update_network(
+        &self,
+        update: network::EndpointUpdate,
+        attach: bool,
+    ) -> Result<()> {
+        let network = self
+            .network
+            .clone()
+            .ok_or_else(|| anyhow!("network_update_unsupported: the sandbox has no network"))?;
+        if !attach {
+            Self::network_step(network, update, NetworkStep::Detach)
+                .context("network_update_failed: detach")?;
+            return Ok(());
+        }
+        let attached = Self::network_step(network.clone(), update.clone(), NetworkStep::Attach)
+            .context("network_update_failed: attach")?
+            .ok_or_else(|| anyhow!("network_update_failed: nothing was attached"))?;
+        info!(
+            sl!(),
+            "attached {} as {:?}", attached.host_interface, attached.interface
+        );
+        let told = async {
+            self.update_interface(attached.interface.clone()).await?;
+            Self::network_step(network.clone(), update.clone(), NetworkStep::Refresh)?;
+            self.handle_neighbours(network.as_ref())
+                .await
+                .context("handle neighbors")?;
+            self.handle_routes(network.as_ref())
+                .await
+                .context("handle routes")?;
+            Self::network_step(network.clone(), update.clone(), NetworkStep::Confirm).map(|_| ())
+        }
+        .await;
+        if let Err(e) = told {
+            // The guest is not given half an interface.
+            if let Err(undo) =
+                Self::network_step(network.clone(), update.clone(), NetworkStep::Discard)
+            {
+                warn!(sl!(), "failed to take back the interface: {:?}", undo);
+            }
+            return Err(e).context("network_update_failed: the guest was not told");
+        }
+        Ok(())
+    }
+
+    pub async fn refresh_network(&self) -> Result<()> {
+        let network = self
+            .network
+            .clone()
+            .ok_or_else(|| anyhow!("network_update_unsupported: the sandbox has no network"))?;
+        let nothing = network::EndpointUpdate {
+            port_id: String::new(),
+            interface: String::new(),
+            mac: String::new(),
+            mtu: 0,
+        };
+        Self::network_step(network.clone(), nothing, NetworkStep::Refresh)
+            .context("network_update_failed: refresh")?;
+        self.handle_neighbours(network.as_ref())
+            .await
+            .context("network_update_failed: neighbors")?;
+        self.handle_routes(network.as_ref())
+            .await
+            .context("network_update_failed: routes")
+    }
+
+    async fn update_interface(&self, i: agent::Interface) -> Result<()> {
+        // As handle_interfaces: the guest needs time to find the device.
+        let mut last_error = None;
+        for attempt in 0..50u32 {
+            match self
+                .agent
+                .update_interface(agent::UpdateInterfaceRequest {
+                    interface: Some(i.clone()),
+                })
+                .await
+            {
+                core::result::Result::Ok(_) => return Ok(()),
+                core::result::Result::Err(e) => {
+                    debug!(
+                        sl!(),
+                        "update_interface attempt {} failed, retrying: {:?}",
+                        attempt + 1,
+                        e
+                    );
+                    last_error = Some(e);
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            }
+        }
+        Err(last_error.unwrap()).context("update interface")
+    }
+
     async fn handle_interfaces(&self, network: &dyn Network) -> Result<()> {
         for i in network.interfaces().await.context("get interfaces")? {
             info!(sl!(), "update interface {:?}", i);
@@ -454,11 +607,19 @@ impl ResourceManagerInner {
         Ok(())
     }
 
+    pub fn set_incoming(&mut self, incoming: bool) {
+        self.incoming = incoming;
+    }
+
     pub async fn setup_after_start_vm(&mut self) -> Result<()> {
         self.cgroups_resource
             .setup_after_start_vm(self.hypervisor.as_ref())
             .await
             .context("setup cgroups after start vm")?;
+
+        if self.incoming {
+            return Ok(());
+        }
 
         if let Some(share_fs) = self.share_fs.as_ref() {
             share_fs
@@ -692,6 +853,7 @@ impl ResourceManagerInner {
                         queue_size: blkdev_info.queue_size,
                         logical_sector_size: blkdev_info.block_device_logical_sector_size,
                         physical_sector_size: blkdev_info.block_device_physical_sector_size,
+                        serial_override: serial_of_by_id_path(&d.path().to_string_lossy()),
                         ..Default::default()
                     });
 
@@ -1204,22 +1366,6 @@ impl ResourceManagerInner {
             }
         }
 
-        if !steps.cgroup {
-            info!(sl!(), "begin cgroup cleanup");
-            match self
-                .cgroups_resource
-                .delete()
-                .await
-                .context("delete cgroup")
-            {
-                Ok(()) => {
-                    steps.cgroup = true;
-                    info!(sl!(), "cgroup cleanup finished");
-                }
-                Err(e) => errors.push(e),
-            }
-        }
-
         // cleanup sandbox bind mounts: setup = false
         if !steps.bind_mounts {
             match self
@@ -1232,6 +1378,21 @@ impl ResourceManagerInner {
             }
         }
 
+        // Nova share daemons (ADR-045) end like the sandbox daemon once the
+        // VMM has closed their sockets; a failure of one never skips the other.
+        let shares_stopped = match self
+            .nova_shares
+            .stop(true)
+            .await
+            .context("stop share virtiofsd")
+        {
+            Ok(()) => true,
+            Err(e) => {
+                errors.push(e);
+                false
+            }
+        };
+
         // stop share fs daemon (e.g., virtiofsd, nydusd) before cleaning up mount
         if !steps.share_fs_daemon {
             if let Some(share_fs) = &self.share_fs {
@@ -1241,6 +1402,24 @@ impl ResourceManagerInner {
                 }
             } else {
                 steps.share_fs_daemon = true;
+            }
+        }
+
+        // The VMM and the share-fs helpers must be gone before this shim moves
+        // out and its group is destroyed.
+        if steps.share_fs_daemon && shares_stopped && !steps.cgroup {
+            info!(sl!(), "begin cgroup cleanup");
+            match self
+                .cgroups_resource
+                .delete()
+                .await
+                .context("delete cgroup")
+            {
+                Ok(()) => {
+                    steps.cgroup = true;
+                    info!(sl!(), "cgroup cleanup finished");
+                }
+                Err(e) => errors.push(e),
             }
         }
 
@@ -1450,6 +1629,8 @@ impl Persist for ResourceManagerInner {
             network_applied: true,
             share_fs: None,
             nydus_share_fs: None,
+            nova_shares: NovaShareDaemons::default(),
+            incoming: false,
             rootfs_resource: RootFsResource::new(),
             volume_resource: VolumeResource::restore(resource_state.ephemeral_disks),
             cgroups_resource: CgroupsResource::restore(

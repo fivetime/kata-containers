@@ -21,11 +21,12 @@ use crate::VmmState;
 use crate::{BlockConfigModern, BlockDeviceModern};
 use anyhow::{anyhow, ensure, Context, Result};
 use ch_config::ch_api::cloud_hypervisor_vm_device_add;
+use ch_config::ch_api::cloud_hypervisor_vm_info;
 use ch_config::ch_api::{
     cloud_hypervisor_vm_blockdev_add, cloud_hypervisor_vm_device_remove,
-    cloud_hypervisor_vm_fs_add, cloud_hypervisor_vm_netdev_add_with_fds,
-    cloud_hypervisor_vm_resize_disk, cloud_hypervisor_vm_vsock_add, PciDeviceInfo,
-    VmRemoveDeviceData, VmResizeDiskData,
+    cloud_hypervisor_vm_fs_add, cloud_hypervisor_vm_netdev_add,
+    cloud_hypervisor_vm_netdev_add_with_fds, cloud_hypervisor_vm_resize_disk,
+    cloud_hypervisor_vm_vsock_add, PciDeviceInfo, VmRemoveDeviceData, VmResizeDiskData,
 };
 use ch_config::convert::{DEFAULT_DISK_QUEUES, DEFAULT_DISK_QUEUE_SIZE, DEFAULT_NUM_PCI_SEGMENTS};
 use ch_config::DiskConfig;
@@ -52,6 +53,12 @@ use virtio_bindings::bindings::virtio_blk::VIRTIO_BLK_ID_BYTES;
 
 const VIRTIO_FS: &str = "virtio-fs";
 
+// Nova Kata (ADR-044): the key of a network device in `device_ids`, where
+// block and VFIO devices are kept by their device id.
+fn network_device_key(host_dev_name: &str) -> String {
+    format!("network-{host_dev_name}")
+}
+
 impl CloudHypervisorInner {
     pub(crate) async fn add_device(&mut self, device: DeviceType) -> Result<DeviceType> {
         if let DeviceType::Network(net) = &device {
@@ -61,6 +68,9 @@ impl CloudHypervisorInner {
                 net.config.host_dev_name
             );
         }
+        // Nova Kata (ADR-064). Before the VMM runs its launch does this.
+        self.admit(&device).await?;
+
         if self.state != VmmState::VmRunning {
             // If the VM is not running, add the device to the pending list to
             // be handled later.
@@ -137,8 +147,15 @@ impl CloudHypervisorInner {
         match device {
             DeviceType::Vfio(vfiodev) => self.inner_remove_device(vfiodev.device_id.as_str()).await,
             DeviceType::BlockModern(blockdev) => {
-                let device_id = blockdev.lock().await.device_id.clone();
-                self.inner_remove_device(device_id.as_str()).await
+                let (device_id, path) = {
+                    let device = blockdev.lock().await;
+                    (device.device_id.clone(), device.config.path_on_host.clone())
+                };
+                self.inner_remove_device(device_id.as_str()).await?;
+                match &self.vmm_tree {
+                    Some(tree) => tree.remove_disk(&path),
+                    None => Ok(()),
+                }
             }
             _ => Ok(()),
         }
@@ -324,21 +341,12 @@ impl CloudHypervisorInner {
             .is_direct
             .unwrap_or(self.config.blockdev_info.block_device_cache_direct);
 
-        disk_config.rate_limiter_config = RateLimiterConfig::new(
-            self.config.blockdev_info.disk_rate_limiter_bw_max_rate,
-            self.config.blockdev_info.disk_rate_limiter_ops_max_rate,
-            self.config
-                .blockdev_info
-                .disk_rate_limiter_bw_one_time_burst,
-            self.config
-                .blockdev_info
-                .disk_rate_limiter_ops_one_time_burst,
-        );
+        disk_config.rate_limiter_config = disk_rate_limiter(&self.config.blockdev_info, config)?;
 
         Ok(disk_config)
     }
 
-    fn is_vm_boot_file(&self, path: &str) -> bool {
+    pub(crate) fn is_vm_boot_file(&self, path: &str) -> bool {
         let boot_info = &self.config.boot_info;
 
         (!boot_info.image.is_empty() && path == boot_info.image)
@@ -357,7 +365,18 @@ impl CloudHypervisorInner {
 
         let disk_config = self.make_disk_config(&config)?;
 
-        let response = cloud_hypervisor_vm_blockdev_add(&self.api_socket, disk_config).await?;
+        let response = match cloud_hypervisor_vm_blockdev_add(&self.api_socket, disk_config).await {
+            Ok(response) => response,
+            Err(error) => {
+                // The VMM has not this disk.
+                if let Some(tree) = &self.vmm_tree {
+                    if let Err(error) = tree.remove_disk(&config.path_on_host) {
+                        error!(sl!(), "after a failed attach: {:?}", error);
+                    }
+                }
+                return Err(error);
+            }
+        };
 
         if let Some(detail) = response {
             debug!(sl!(), "blockdev add response: {:?}", detail);
@@ -379,22 +398,70 @@ impl CloudHypervisorInner {
         let netdev = device.clone();
 
         let mut clh_net_config = NetConfig::try_from(device.config)?;
-        // When using fds to pass the tap device to cloud-hypervisor, tap and id fields should be None
-        clh_net_config.tap = None;
+        // Nova Kata (ADR-052): the tap by its name, as at boot.
+        clh_net_config.tap = Some(netdev.config.host_dev_name.clone());
         clh_net_config.id = None;
-        let files = open_named_tuntap(&netdev.config.host_dev_name, netdev.config.queue_num as u32)
-            .context("open named tuntap")?;
-
-        let fds = files.iter().map(|f| f.as_raw_fd()).collect();
-
-        let response =
-            cloud_hypervisor_vm_netdev_add_with_fds(&self.api_socket, clh_net_config, fds).await?;
+        clh_net_config.fds = None;
+        let response = if is_rootless() {
+            // The VMM may not open the tap itself.
+            clh_net_config.tap = None;
+            let files =
+                open_named_tuntap(&netdev.config.host_dev_name, netdev.config.queue_num as u32)
+                    .context("open named tuntap")?;
+            let fds = files.iter().map(|f| f.as_raw_fd()).collect();
+            cloud_hypervisor_vm_netdev_add_with_fds(&self.api_socket, clh_net_config, fds).await?
+        } else {
+            cloud_hypervisor_vm_netdev_add(&self.api_socket, clh_net_config).await?
+        };
 
         if let Some(detail) = response {
             debug!(sl!(), "netdev add response: {:?}", detail);
+            // The name the VMM gave the device is what removes it.
+            let dev_info: PciDeviceInfo =
+                serde_json::from_str(detail.as_str()).map_err(|e| anyhow!(e))?;
+            self.device_ids.insert(
+                network_device_key(&netdev.config.host_dev_name),
+                dev_info.id,
+            );
         }
 
         Ok(DeviceType::Network(netdev))
+    }
+
+    // Nova Kata (ADR-044). A device that was added with the VM is known to
+    // the VMM by a name of its own choice; it is found by its MAC address.
+    pub(crate) async fn remove_network_device(&mut self, device: NetworkDevice) -> Result<()> {
+        let key = network_device_key(&device.config.host_dev_name);
+        if !self.device_ids.contains_key(&key) {
+            let mac = device
+                .config
+                .guest_mac
+                .as_ref()
+                .map(|mac| format!("{mac:?}"))
+                .ok_or_else(|| anyhow!("network_update_conflict: the device has no MAC"))?;
+            let info = cloud_hypervisor_vm_info(&self.api_socket)
+                .await
+                .context("read the devices of the VM")?;
+            let named: Vec<String> = info
+                .config
+                .net
+                .iter()
+                .flatten()
+                .filter(|net| net.mac.to_string().eq_ignore_ascii_case(&mac))
+                .filter_map(|net| net.id.clone())
+                .collect();
+            if named.len() != 1 {
+                return Err(anyhow!(
+                    "network_update_conflict: {} devices of the VM have the MAC {}",
+                    named.len(),
+                    mac
+                ));
+            }
+            self.device_ids.insert(key.clone(), named[0].clone());
+        }
+        self.inner_remove_device(&key).await?;
+        self.device_ids.remove(&key);
+        Ok(())
     }
 
     pub(crate) async fn get_shared_devices(
@@ -430,27 +497,35 @@ impl CloudHypervisorInner {
                     let network_queues_pairs = net_device.config.queue_num;
 
                     let mut net_config = NetConfig::try_from(net_device.config.clone())?;
-                    // When using fds to pass the tap device to cloud-hypervisor, tap and id fields should be None
-                    net_config.tap = None;
+                    // Nova Kata (ADR-052): the tap by its name, which the
+                    // VMM opens in its own network namespace, the sandbox's.
+                    // A tap passed as fds does not live-migrate: the
+                    // destination's VMM reopens the devices from the
+                    // configuration it receives, by name.
+                    net_config.tap = Some(net_device.config.host_dev_name.clone());
                     net_config.id = None;
+                    net_config.fds = None;
+                    if is_rootless() {
+                        // This VMM may not open the tap itself. It is opened
+                        // here, in the sandbox's network namespace.
+                        net_config.tap = None;
+                        let netns = self.netns.clone().unwrap_or_default();
+                        let _netns_guard = NetnsGuard::new(&netns).context("new netns guard")?;
+                        let fds = open_named_tuntap(
+                            &net_device.config.host_dev_name,
+                            network_queues_pairs as u32,
+                        )
+                        .context("open named tuntap")?
+                        .into_iter()
+                        .map(|f| f.into_raw_fd())
+                        .collect();
+                        net_config.fds = Some(fds);
+                    }
 
                     info!(
                         sl!(),
                         "network device queue pairs {:?}", network_queues_pairs
                     );
-
-                    // we need ensure opening network device happens in netns.
-                    let netns = self.netns.clone().unwrap_or_default();
-                    let _netns_guard = NetnsGuard::new(&netns).context("new netns guard")?;
-                    let fds = open_named_tuntap(
-                        &net_device.config.host_dev_name,
-                        network_queues_pairs as u32,
-                    )
-                    .context("open named tuntap")?
-                    .into_iter()
-                    .map(|f| f.into_raw_fd())
-                    .collect();
-                    net_config.fds = Some(fds);
                     network_devices.push(net_config);
                 }
                 DeviceType::Vfio(vfio_device) => {
@@ -535,6 +610,82 @@ impl TryFrom<NetworkConfig> for NetConfig {
     }
 }
 
+/// The rate limiter of a disk: its own limits (openstack-nova-kata ADR-051),
+/// which refuse what Cloud Hypervisor cannot keep, or else the sandbox's.
+fn disk_rate_limiter(
+    blockdev_info: &kata_types::config::hypervisor::BlockDeviceInfo,
+    config: &BlockConfigModern,
+) -> Result<Option<RateLimiterConfig>> {
+    if let Some(limits) = config.io_limits.as_ref() {
+        return Ok(Some(limits.rate_limiter("cloud-hypervisor")?));
+    }
+    Ok(RateLimiterConfig::new(
+        blockdev_info.disk_rate_limiter_bw_max_rate,
+        blockdev_info.disk_rate_limiter_ops_max_rate,
+        blockdev_info.disk_rate_limiter_bw_one_time_burst,
+        blockdev_info.disk_rate_limiter_ops_one_time_burst,
+    ))
+}
+
+#[cfg(test)]
+mod nova_volume_qos_tests {
+    use super::*;
+    use crate::BlockIoLimits;
+
+    #[test]
+    fn nova_volume_qos_ch_disk_rate_limiter() {
+        let mut info = kata_types::config::hypervisor::BlockDeviceInfo {
+            disk_rate_limiter_bw_max_rate: 7,
+            disk_rate_limiter_ops_max_rate: 9,
+            ..Default::default()
+        };
+        info.disk_rate_limiter_ops_one_time_burst = Some(3);
+        let mut config = BlockConfigModern::default();
+        // Without limits of its own the disk keeps the sandbox's.
+        assert_eq!(
+            disk_rate_limiter(&info, &config).unwrap(),
+            RateLimiterConfig::new(7, 9, None, Some(3))
+        );
+        config.io_limits = Some(BlockIoLimits {
+            total_bytes_sec: Some(1048576),
+            total_iops_sec: Some(200),
+            ..Default::default()
+        });
+        let limiter = disk_rate_limiter(&info, &config).unwrap().unwrap();
+        let bandwidth = limiter.bandwidth.unwrap();
+        assert_eq!(
+            (
+                bandwidth.size,
+                bandwidth.one_time_burst,
+                bandwidth.refill_time
+            ),
+            (1048576, None, 1000)
+        );
+        let ops = limiter.ops.unwrap();
+        assert_eq!(
+            (ops.size, ops.one_time_burst, ops.refill_time),
+            (200, None, 1000)
+        );
+        let mut disk = DiskConfig::try_from(config.clone()).unwrap();
+        disk.rate_limiter_config = disk_rate_limiter(&info, &config).unwrap();
+        let json = serde_json::to_value(&disk).unwrap();
+        assert_eq!(json["rate_limiter_config"]["bandwidth"]["size"], 1048576);
+        assert!(json["rate_limiter_config"]["bandwidth"]["one_time_burst"].is_null());
+        assert_eq!(json["rate_limiter_config"]["ops"]["size"], 200);
+        assert_eq!(json["rate_limiter_config"]["ops"]["refill_time"], 1000);
+        // Read, write and size limits are refused, not approximated.
+        config.io_limits = Some(BlockIoLimits {
+            total_iops_sec: Some(200),
+            size_iops_sec: Some(4096),
+            ..Default::default()
+        });
+        assert_eq!(
+            disk_rate_limiter(&info, &config).unwrap_err().to_string(),
+            "volume_qos_unsupported: cloud-hypervisor cannot keep size_iops_sec"
+        );
+    }
+}
+
 impl TryFrom<BlockConfigModern> for DiskConfig {
     type Error = anyhow::Error;
 
@@ -554,11 +705,7 @@ impl TryFrom<BlockConfigModern> for DiskConfig {
 
         let disk_config: DiskConfig = DiskConfig {
             path: Some(blkcfg.path_on_host.as_str().into()),
-            serial: if blkcfg.serial_override.is_empty() {
-                None
-            } else {
-                Some(blkcfg.serial_override)
-            },
+            serial: Some(blkcfg.serial_override),
             readonly: blkcfg.is_readonly,
             // Boot-time devices such as extensions leave queue settings unset.
             // Cloud Hypervisor requires nonzero values even for cold-plugged disks.
@@ -692,7 +839,7 @@ mod tests {
         for (disk, (path, serial)) in disks.iter().zip([
             ("/coco.img", Some("extension-coco")),
             ("/devkit.img", Some("extension-devkit")),
-            ("/initdata.img", None),
+            ("/initdata.img", Some("")),
         ]) {
             assert_eq!(disk.path, Some(PathBuf::from(path)));
             assert!(disk.readonly);
@@ -898,5 +1045,71 @@ mod tests {
                 assert!(error.to_string().contains("must be normalized"));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod nova_shares_ch_tests {
+    use super::*;
+
+    #[test]
+    fn nova_shares_ch_boot_fs_configs() {
+        let vm_path = String::from("/run/kata/s");
+        let config = |tag: &str, sock: &str| ShareFsConfig {
+            host_shared_path: String::from("/srv/share"),
+            fs_type: String::from(VIRTIO_FS),
+            sock_path: String::from(sock),
+            mount_tag: String::from(tag),
+            queue_size: 1024,
+            queue_num: 1,
+            ..Default::default()
+        };
+        let main = FsConfig::try_from(ShareFsSettings::new(
+            config("kataShared", "/run/kata/s/root/virtiofsd.sock"),
+            vm_path.clone(),
+        ))
+        .unwrap();
+        let share = FsConfig::try_from(ShareFsSettings::new(
+            config("share-a", "/run/kata/s/root/virtiofsd-share-0.sock"),
+            vm_path,
+        ))
+        .unwrap();
+        assert_eq!(share.tag, "share-a");
+        assert_eq!(
+            share.socket,
+            PathBuf::from("/run/kata/s/root/virtiofsd-share-0.sock")
+        );
+        assert_eq!((share.num_queues, share.queue_size), (1, 1024));
+        // Cloud Hypervisor names a device without an id itself (_fs0, _fs1).
+        assert!(main.id.is_none() && share.id.is_none());
+        assert_ne!(main.tag, share.tag);
+        assert_ne!(main.socket, share.socket);
+    }
+}
+
+#[cfg(test)]
+mod nova_disk_serial_ch_tests {
+    use super::*;
+
+    #[test]
+    fn nova_disk_serial_ch_is_the_given_one_or_none() {
+        let disk = DiskConfig::try_from(BlockConfigModern {
+            path_on_host: "/dev/rbd0".into(),
+            serial_override: "5b0c1d2e-3f40-4a5b-8".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(disk.serial.as_deref(), Some("5b0c1d2e-3f40-4a5b-8"));
+        let disk = DiskConfig::try_from(BlockConfigModern {
+            path_on_host: "/dev/rbd1".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        // Empty, not None: Cloud Hypervisor would make one up from the
+        // backing file's device and inode numbers.
+        assert_eq!(disk.serial.as_deref(), Some(""));
+        assert!(serde_json::to_string(&disk)
+            .unwrap()
+            .contains("\"serial\":\"\""));
     }
 }

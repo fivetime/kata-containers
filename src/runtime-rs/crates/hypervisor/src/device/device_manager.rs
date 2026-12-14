@@ -69,6 +69,9 @@ struct SharedInfo {
     block_index: u64,
     released_pmem_index: Vec<u64>,
     released_block_index: Vec<u64>,
+    // Nova Kata (ADR-052): on a migration's destination, the index each
+    // block device (by its host path) had on the source.
+    block_index_pins: HashMap<String, u64>,
 }
 
 impl SharedInfo {
@@ -78,7 +81,41 @@ impl SharedInfo {
             block_index: 0,
             released_pmem_index: vec![],
             released_block_index: vec![],
+            block_index_pins: HashMap::new(),
         }
+    }
+
+    /// The pinned indexes are held back from the free ones: the counter
+    /// starts after the highest, and the lower indexes no pin names are the
+    /// free ones, so a device without a pin never takes a pinned index.
+    fn set_block_index_pins(&mut self, pins: HashMap<String, u64>) -> Result<()> {
+        if self.block_index != 0 || !self.released_block_index.is_empty() {
+            return Err(anyhow!(
+                "migration_invalid: block indexes are pinned after a block device was added"
+            ));
+        }
+        let pinned: std::collections::HashSet<u64> = pins.values().copied().collect();
+        if pinned.len() != pins.len() {
+            return Err(anyhow!(
+                "migration_invalid: two block devices pin one index"
+            ));
+        }
+        if let Some(highest) = pinned.iter().max() {
+            self.block_index = highest + 1;
+            self.released_block_index = (0..*highest).filter(|i| !pinned.contains(i)).collect();
+            self.released_block_index.sort_by(|a, b| b.cmp(a));
+        }
+        self.block_index_pins = pins;
+        Ok(())
+    }
+
+    /// The index of a block device: its pin, which is taken once, or a free
+    /// one.
+    fn declare_block_index_for(&mut self, path: &str) -> Result<u64> {
+        if let Some(index) = self.block_index_pins.remove(path) {
+            return Ok(index);
+        }
+        self.declare_device_index(false)
     }
 
     fn declare_device_index(&mut self, is_pmem: bool) -> Result<u64> {
@@ -220,6 +257,38 @@ impl DeviceManager {
         Ok(())
     }
 
+    /// Nova Kata (ADR-044): take the network device of the host interface
+    /// from the running guest. The device leaves the manager only when the
+    /// hypervisor has removed it.
+    pub async fn remove_network_device(&mut self, host_dev_name: &str) -> Result<()> {
+        let device_id = self
+            .find_device(host_dev_name.to_owned())
+            .await
+            .ok_or_else(|| {
+                anyhow!(
+                    "network_update_conflict: no device of host interface {}",
+                    host_dev_name
+                )
+            })?;
+        let DeviceType::Network(device) = self.get_device_info(&device_id).await? else {
+            return Err(anyhow!(
+                "network_update_conflict: {} is no network device",
+                host_dev_name
+            ));
+        };
+        if !self.hypervisor.supports_network_removal() {
+            return Err(anyhow!(
+                "network_update_unsupported: this hypervisor removes no network device"
+            ));
+        }
+        self.hypervisor
+            .remove_network_device(device)
+            .await
+            .context("remove network device")?;
+        self.devices.remove(&device_id);
+        Ok(())
+    }
+
     pub async fn try_remove_device(&mut self, device_id: &str) -> Result<()> {
         if let Some(dev) = self.devices.get(device_id) {
             let mut device_guard = dev.lock().await;
@@ -313,13 +382,63 @@ impl DeviceManager {
         None
     }
 
+    /// Nova Kata (ADR-052): on a migration's destination, every block
+    /// device takes the index it had on the source.
+    pub fn set_block_index_pins(&mut self, pins: HashMap<String, u64>) -> Result<()> {
+        self.shared_info.set_block_index_pins(pins)
+    }
+
+    /// Nova Kata (ADR-052): the block devices of the sandbox, by host path
+    /// and index, for a migration's manifest; the guest image (a pmem
+    /// device) is the profile's own and is not listed.
+    pub async fn migration_blocks(&self) -> Vec<crate::migration::BlockPin> {
+        // The guest's own image is the VMM's, the same on every host: a
+        // QEMU NVDIMM, a Cloud Hypervisor disk. It is none of the instance's.
+        let boot = self.hypervisor.hypervisor_config().await.boot_info;
+        let mut pins = Vec::new();
+        for device in self.devices.values() {
+            if let DeviceType::BlockModern(block) = device.lock().await.get_device_info().await {
+                let config = block.lock().await.config.clone();
+                if config.driver_option == *KATA_NVDIMM_DEV_TYPE
+                    || (!boot.image.is_empty() && config.path_on_host == boot.image)
+                    || (!boot.initrd.is_empty() && config.path_on_host == boot.initrd)
+                {
+                    continue;
+                }
+                // Which devices are copied is the gateway's to say, by
+                // what the root is; the shim names them all alike.
+                pins.push(crate::migration::BlockPin {
+                    path: config.path_on_host,
+                    index: config.index,
+                    copy: false,
+                    bus: None,
+                    slot: None,
+                });
+            }
+        }
+        pins.sort_by_key(|pin| pin.index);
+        pins
+    }
+
     fn get_dev_virt_path(
         &mut self,
         dev_type: &str,
         is_pmem: bool,
     ) -> Result<Option<(u64, String)>> {
+        self.get_dev_virt_path_for(dev_type, is_pmem, None)
+    }
+
+    fn get_dev_virt_path_for(
+        &mut self,
+        dev_type: &str,
+        is_pmem: bool,
+        host_path: Option<&str>,
+    ) -> Result<Option<(u64, String)>> {
         let virt_path = if dev_type == DEVICE_TYPE_BLOCK {
-            let current_index = self.shared_info.declare_device_index(is_pmem)?;
+            let current_index = match host_path {
+                Some(path) if !is_pmem => self.shared_info.declare_block_index_for(path)?,
+                _ => self.shared_info.declare_device_index(is_pmem)?,
+            };
             let drive_name = if is_pmem {
                 format!("pmem{current_index}")
             } else {
@@ -343,6 +462,17 @@ impl DeviceManager {
             DeviceConfig::BlockCfgModern(config) => {
                 if let Some(device_matched_id) = self.find_device(config.path_on_host.clone()).await
                 {
+                    // A device is shared only with the limits it was added with.
+                    if let DeviceType::BlockModern(device) =
+                        self.get_device_info(&device_matched_id).await?
+                    {
+                        if device.lock().await.config.io_limits != config.io_limits {
+                            return Err(anyhow!(
+                                "volume_qos_conflict: {} is attached with other limits",
+                                config.path_on_host
+                            ));
+                        }
+                    }
                     return Ok(device_matched_id);
                 }
 
@@ -543,15 +673,18 @@ impl DeviceManager {
             }
         };
 
-        if let Some(virt_path) = self.get_dev_virt_path(DEVICE_TYPE_BLOCK, is_pmem)? {
-            block_config.index = virt_path.0;
-            block_config.virt_path = virt_path.1;
-        }
-
         if block_config.path_on_host.is_empty() {
             block_config.path_on_host =
                 get_host_path(DEVICE_TYPE_BLOCK, config.major, config.minor)
                     .context("failed to get host path")?;
+        }
+
+        let host_path = block_config.path_on_host.clone();
+        if let Some(virt_path) =
+            self.get_dev_virt_path_for(DEVICE_TYPE_BLOCK, is_pmem, Some(&host_path))?
+        {
+            block_config.index = virt_path.0;
+            block_config.virt_path = virt_path.1;
         }
 
         Ok(Arc::new(Mutex::new(BlockDeviceModernHandle::new(
@@ -737,9 +870,27 @@ pub async fn find_cold_plugged_vfio_ap(
     None
 }
 
+// SPDX-License-Identifier: Apache-2.0
+impl DeviceManager {
+    pub fn supports_block_growth(&self) -> bool {
+        self.hypervisor.supports_block_growth()
+    }
+    /// Caller holds the manager write lock and the owning attachment lock.
+    /// Lookup only an existing device ID; never create or search by display path.
+    pub async fn grow_block_device(&mut self, device_id: &str, requested: u64) -> Result<()> {
+        let handle = self
+            .devices
+            .get(device_id)
+            .context("block growth device is absent")?;
+        let device = handle.lock().await;
+        let info = device.get_device_info().await;
+        self.hypervisor.grow_block_device(info, requested).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::DeviceManager;
+    use super::{DeviceManager, SharedInfo};
     use crate::{
         device::{device_manager::get_block_device_info, DeviceConfig, DeviceType},
         qemu::Qemu,
@@ -747,6 +898,7 @@ mod tests {
     };
     use anyhow::{anyhow, Context, Result};
     use kata_types::config::hypervisor::TopologyConfigInfo;
+    use std::collections::HashMap;
     use std::sync::Arc;
     use tests_utils::load_test_config;
     use tokio::sync::RwLock;
@@ -790,6 +942,43 @@ mod tests {
         assert_eq!(dm.network_queue_pairs(8).await, 8);
         assert_eq!(dm.network_queue_pairs(256).await, 256);
         assert_eq!(dm.network_queue_pairs(512).await, 256);
+    }
+
+    #[tokio::test]
+    async fn pinned_block_indexes_are_kept_and_free_ones_fill_the_holes() {
+        let mut info = SharedInfo::new().await;
+        info.set_block_index_pins(HashMap::from([
+            ("/dev/rbd3".to_string(), 0),
+            ("/dev/rbd5".to_string(), 3),
+        ]))
+        .unwrap();
+        // A device without a pin takes a free index, never a pinned one.
+        assert_eq!(info.declare_block_index_for("/other").unwrap(), 1);
+        assert_eq!(info.declare_block_index_for("/dev/rbd5").unwrap(), 3);
+        assert_eq!(info.declare_block_index_for("/dev/rbd3").unwrap(), 0);
+        assert_eq!(info.declare_block_index_for("/another").unwrap(), 2);
+        // The counter moves on with every index declared (upstream's
+        // declare_index!), so the next ones are new and unique.
+        let third = info.declare_block_index_for("/a-third").unwrap();
+        assert!(third > 3);
+        // A pin is taken once.
+        assert!(info.declare_block_index_for("/dev/rbd3").unwrap() > third);
+    }
+
+    #[tokio::test]
+    async fn block_indexes_are_pinned_before_any_device() {
+        let mut info = SharedInfo::new().await;
+        info.declare_device_index(false).unwrap();
+        assert!(info
+            .set_block_index_pins(HashMap::from([("/a".to_string(), 0)]))
+            .is_err());
+        let mut info = SharedInfo::new().await;
+        assert!(info
+            .set_block_index_pins(HashMap::from([
+                ("/a".to_string(), 1),
+                ("/b".to_string(), 1)
+            ]))
+            .is_err());
     }
 
     async fn new_device_manager() -> Result<Arc<RwLock<DeviceManager>>> {

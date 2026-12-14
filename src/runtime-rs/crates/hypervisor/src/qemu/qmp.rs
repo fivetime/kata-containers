@@ -8,6 +8,7 @@ use crate::qemu::block_source::{block_fd_node_name, block_fd_opaque, prepare_blo
 use crate::qemu::cmdline_generator::{CcwSubChannel, DeviceVirtioNet, Netdev, QMP_SOCKET_FILE};
 use crate::utils::get_jailer_root;
 use crate::virtio_blk_modern::BlockSourceFormat;
+use crate::BlockIoLimits;
 use crate::VcpuThreadIds;
 
 use anyhow::{anyhow, Context, Result};
@@ -20,7 +21,7 @@ use qapi_qmp::{
     MigrationInfo, PciDeviceInfo,
 };
 use qapi_qmp::{migrate, migrate_incoming, migrate_set_capabilities};
-use qapi_qmp::{MigrationCapability, MigrationCapabilityStatus};
+use qapi_qmp::{MigrationCapability, MigrationCapabilityStatus, MigrationStatus};
 use std::collections::{HashMap, HashSet};
 use std::convert::TryFrom;
 use std::fmt::{Debug, Error, Formatter};
@@ -28,6 +29,12 @@ use std::io::{self, BufRead, BufReader, Read};
 use std::ops::{Deref, DerefMut};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
+
+// Nova Kata (ADR-052): the names under which the shim hands QEMU the
+// migration's sockets (QMP getfd).
+const MIGRATION_OUT_FD: &str = "nova-migration-out";
+const MIGRATION_IN_FD: &str = "nova-migration-in";
+const NBD_LISTENER_FD: &str = "nova-nbd-listener";
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -186,6 +193,17 @@ pub struct Qmp {
     // backend is removed because format drivers such as VMDK may reopen an
     // extent after blockdev-add completes.
     block_fdsets: HashMap<String, Vec<i64>>,
+
+    // Nova Kata (ADR-052): the guest MAC of each network device on a bridge
+    // (by its frontend id), and, on a migration's destination, the place
+    // each MAC had on the source.
+    network_macs: HashMap<String, String>,
+    /// Nova Kata (ADR-052): by frontend id, whether the NIC is modern virtio.
+    network_modern: HashMap<String, bool>,
+    network_pins: HashMap<String, (String, i64, bool)>,
+    /// Nova Kata (ADR-058): on a migration's destination, the place each
+    /// virtio-blk device had on the source, by its index.
+    block_pins: HashMap<u64, (String, i64)>,
 }
 
 // We have to implement Debug since the Hypervisor trait requires it and Qmp
@@ -222,6 +240,10 @@ impl Qmp {
                 ccw_subchannel: None,
                 pci_bridge_devices: HashMap::new(),
                 block_fdsets: HashMap::new(),
+                network_macs: HashMap::new(),
+                network_modern: HashMap::new(),
+                network_pins: HashMap::new(),
+                block_pins: HashMap::new(),
             };
 
             let info = qmp.qmp.handshake().context("qmp handshake failed")?;
@@ -316,6 +338,304 @@ impl Qmp {
         Ok(migrate_info)
     }
 
+    /// Nova Kata (ADR-052): on a migration's destination, the place each
+    /// network device had on the source, by its guest MAC.
+    pub fn set_network_pins(&mut self, pins: HashMap<String, (String, i64, bool)>) {
+        self.network_pins = pins;
+    }
+
+    /// Nova Kata (ADR-058): on a migration's destination, the place each
+    /// virtio-blk device had on the source, by its index.
+    pub fn set_block_pins(&mut self, pins: HashMap<u64, (String, i64)>) {
+        self.block_pins = pins;
+    }
+
+    /// Nova Kata (ADR-058): the place of each block device on a bridge, by
+    /// its index (the device id is its node, `drive-<index>`).
+    pub fn migration_block_places(&self) -> HashMap<u64, (String, i64)> {
+        let mut places = HashMap::new();
+        for (bus, slots) in &self.pci_bridge_devices {
+            for (slot, device) in slots {
+                if let Some(index) = device
+                    .strip_prefix("drive-")
+                    .and_then(|index| index.parse::<u64>().ok())
+                {
+                    places.insert(index, (bus.clone(), *slot));
+                }
+            }
+        }
+        places
+    }
+
+    /// Nova Kata (ADR-052): the network devices on the bridges, by MAC.
+    pub fn migration_networks(&self) -> Vec<crate::migration::NetworkPin> {
+        let mut pins = Vec::new();
+        for (bus, slots) in &self.pci_bridge_devices {
+            for (slot, frontend) in slots {
+                if let Some(mac) = self.network_macs.get(frontend) {
+                    pins.push(crate::migration::NetworkPin {
+                        mac: mac.clone(),
+                        bus: bus.clone(),
+                        slot: *slot,
+                        modern: self.network_modern.get(frontend).copied().unwrap_or(true),
+                    });
+                }
+            }
+        }
+        pins.sort_by(|a, b| (a.bus.as_str(), a.slot).cmp(&(b.bus.as_str(), b.slot)));
+        pins
+    }
+
+    /// Nova Kata (ADR-052): send the VM over `stream`, which the shim
+    /// connected in the host's network namespace: QEMU runs in the
+    /// sandbox's, which has no route to the migration network. QEMU's
+    /// `migrate` returns once the transfer began; query-migrate follows it.
+    pub fn migration_send(
+        &mut self,
+        stream: &impl AsRawFd,
+        params: &crate::migration::MigrationParams,
+    ) -> Result<()> {
+        // return-path: the source's transfer completes only once the
+        // destination has loaded the state; one that fails to load it fails
+        // the migration and the source runs on (ADR-052, one writer).
+        self.qmp
+            .execute(&migrate_set_capabilities {
+                capabilities: vec![
+                    MigrationCapabilityStatus {
+                        capability: MigrationCapability::events,
+                        state: true,
+                    },
+                    MigrationCapabilityStatus {
+                        capability: MigrationCapability::return_path,
+                        state: true,
+                    },
+                ],
+            })
+            .context("set the migration's capabilities")?;
+        let mut parameters = qapi_qmp::MigrateSetParameters::default();
+        if params.downtime_ms > 0 {
+            parameters.downtime_limit = Some(params.downtime_ms);
+        }
+        if params.max_bandwidth > 0 {
+            parameters.max_bandwidth = Some(params.max_bandwidth);
+        }
+        self.qmp
+            .execute(&qapi_qmp::migrate_set_parameters(parameters))
+            .context("set the migration's parameters")?;
+        self.pass_fd(stream.as_raw_fd(), MIGRATION_OUT_FD)
+            .context("hand the migration's connection to QEMU")?;
+        self.execute_migration(&format!("fd:{MIGRATION_OUT_FD}"))
+    }
+
+    pub fn migration_cancel(&mut self) -> Result<()> {
+        self.qmp
+            .execute(&qapi_qmp::migrate_cancel {})
+            .map(|_| ())
+            .context("cancel the migration")
+    }
+
+    /// Nova Kata (ADR-052): query-migrate, as the shim reports it.
+    pub fn migration_progress(&mut self) -> Result<crate::migration::MigrationProgress> {
+        let info = self
+            .qmp
+            .execute(&qmp::query_migrate {})
+            .context("query the migration")?;
+        let status = match info.status {
+            None | Some(MigrationStatus::none) => "none",
+            Some(MigrationStatus::completed) => "completed",
+            Some(MigrationStatus::failed) => "failed",
+            Some(MigrationStatus::cancelled) => "cancelled",
+            Some(_) => "active",
+        };
+        let ram = info.ram.as_ref();
+        let positive = |value: Option<i64>| value.unwrap_or(0).max(0) as u64;
+        Ok(crate::migration::MigrationProgress {
+            status: status.to_string(),
+            transferred: positive(ram.map(|r| r.transferred)),
+            remaining: positive(ram.map(|r| r.remaining)),
+            total_ms: positive(info.total_time),
+            downtime_ms: positive(info.downtime),
+            error: info.error_desc.clone().unwrap_or_default(),
+            ..Default::default()
+        })
+    }
+
+    /// Nova Kata (ADR-052): the block copy of a live migration, QEMU's
+    /// mirror into an NBD export, as libvirt's. The destination exports
+    /// the devices the source copies, on a unix socket of the sandbox the
+    /// shim bridges to the migration's TCP side.
+    /// `listener` is the shim's: QEMU makes no socket of its own (ADR-064).
+    pub fn nbd_exports_start(
+        &mut self,
+        listener: &std::os::unix::net::UnixListener,
+        indexes: &[u64],
+    ) -> Result<()> {
+        self.pass_fd(listener.as_raw_fd(), NBD_LISTENER_FD)?;
+        self.qmp
+            .execute(&qmp::nbd_server_start {
+                addr: qmp::SocketAddressLegacy::fd(qmp::FdSocketAddressWrapper {
+                    data: qmp::FdSocketAddress {
+                        str: NBD_LISTENER_FD.to_string(),
+                    },
+                }),
+                // A migration's TLS ends at the shim (migration_tls).
+                tls_creds: None,
+                tls_authz: None,
+                max_connections: None,
+            })
+            .context("start the NBD server")?;
+        for &index in indexes {
+            let name = export_name(index);
+            self.qmp
+                .execute(&qmp::block_export_add(qmp::BlockExportOptions::nbd {
+                    base: qmp::BlockExportOptionsBase {
+                        id: name.clone(),
+                        node_name: block_node_name(index),
+                        writable: Some(true),
+                        writethrough: None,
+                        fixed_iothread: None,
+                        iothread: None,
+                    },
+                    nbd: qmp::BlockExportOptionsNbd {
+                        base: qmp::BlockExportOptionsNbdBase {
+                            name: Some(name.clone()),
+                            description: None,
+                        },
+                        allocation_depth: None,
+                        bitmaps: None,
+                    },
+                }))
+                .with_context(|| format!("export {name}"))?;
+        }
+        Ok(())
+    }
+
+    /// The exports end before the VM runs: a device the guest writes is
+    /// not exported.
+    pub fn nbd_exports_stop(&mut self, indexes: &[u64]) -> Result<()> {
+        for &index in indexes {
+            if let Err(error) = self.qmp.execute(&qmp::block_export_del {
+                id: export_name(index),
+                mode: Some(qmp::BlockExportRemoveMode::hard),
+            }) {
+                debug!(sl!(), "drop the export {}: {:?}", export_name(index), error);
+            }
+        }
+        self.qmp
+            .execute(&qmp::nbd_server_stop {})
+            .map(|_| ())
+            .context("stop the NBD server")
+    }
+
+    /// The source: mirror the device into the destination's export over
+    /// `stream`, a connection the shim made (QEMU has no route to the
+    /// migration network). The job keeps its end until it is dismissed, so
+    /// that its error is read.
+    pub fn mirror_start(&mut self, index: u64, stream: &impl AsRawFd, speed: u64) -> Result<()> {
+        let fdname = format!("nova-nbd-{index}");
+        self.pass_fd(stream.as_raw_fd(), &fdname)
+            .context("hand the copy's connection to QEMU")?;
+        let target = mirror_node_name(index);
+        self.qmp
+            .execute(&qmp::blockdev_add(qmp::BlockdevOptions::nbd {
+                base: qmp::BlockdevOptionsBase {
+                    auto_read_only: None,
+                    cache: None,
+                    detect_zeroes: None,
+                    discard: None,
+                    force_share: None,
+                    node_name: Some(target.clone()),
+                    read_only: None,
+                },
+                nbd: qmp::BlockdevOptionsNbd {
+                    server: qmp::SocketAddress::fd(qmp::FdSocketAddress { str: fdname }),
+                    export: Some(export_name(index)),
+                    tls_creds: None,
+                    tls_hostname: None,
+                    x_dirty_bitmap: None,
+                    reconnect_delay: None,
+                    open_timeout: None,
+                },
+            }))
+            .with_context(|| format!("open the destination's {}", export_name(index)))?;
+        // The destination's device is a blank sparse file (the snapshotter's
+        // blank root): the mirror copies what the source has and skips its
+        // holes, which it would otherwise write as zeroes, counted against
+        // the bandwidth and allocated on the destination (target-is-zero,
+        // QEMU 10.1, which the crate's schema predates).
+        self.qmp
+            .execute(&BlockdevMirrorOfBlank {
+                job_id: job_name(index),
+                device: block_node_name(index),
+                target,
+                sync: "full",
+                speed: (speed > 0).then_some(speed as i64),
+                auto_dismiss: false,
+                target_is_zero: true,
+            })
+            .map(|_| ())
+            .with_context(|| format!("mirror {}", block_node_name(index)))
+    }
+
+    /// The mirror jobs of the copy, as they stand.
+    pub fn mirror_jobs(&mut self) -> Result<Vec<MirrorJob>> {
+        let jobs = self
+            .qmp
+            .execute(&qmp::query_block_jobs {})
+            .context("query the block jobs")?;
+        let mut result = Vec::new();
+        for job in jobs {
+            let qmp::BlockJobInfo::mirror { base, .. } = &job else {
+                continue;
+            };
+            let Some(index) = base
+                .device
+                .strip_prefix(JOB_PREFIX)
+                .and_then(|rest| rest.parse::<u64>().ok())
+            else {
+                continue;
+            };
+            result.push(MirrorJob {
+                index,
+                ready: base.ready,
+                concluded: matches!(
+                    base.status,
+                    qmp::JobStatus::concluded | qmp::JobStatus::null
+                ),
+                offset: base.offset.max(0) as u64,
+                len: base.len.max(0) as u64,
+                error: base.error.clone().unwrap_or_default(),
+            });
+        }
+        Ok(result)
+    }
+
+    /// Cancel a mirror: a ready one writes its last blocks first (the
+    /// source keeps its own device; nothing pivots), a forced one stops.
+    pub fn mirror_cancel(&mut self, index: u64, force: bool) -> Result<()> {
+        self.qmp
+            .execute(&qmp::block_job_cancel {
+                device: job_name(index),
+                force: Some(force),
+            })
+            .map(|_| ())
+            .with_context(|| format!("cancel {}", job_name(index)))
+    }
+
+    /// Drop a concluded job and its target node; absent is fine.
+    pub fn mirror_dismiss(&mut self, index: u64) {
+        if let Err(error) = self.qmp.execute(&qmp::job_dismiss {
+            id: job_name(index),
+        }) {
+            debug!(sl!(), "dismiss {}: {:?}", job_name(index), error);
+        }
+        if let Err(error) = self.qmp.execute(&qmp::blockdev_del {
+            node_name: mirror_node_name(index),
+        }) {
+            debug!(sl!(), "drop {}: {:?}", mirror_node_name(index), error);
+        }
+    }
+
     pub fn execute_migration_incoming(&mut self, uri: &str) -> Result<()> {
         self.qmp
             .execute(&migrate_incoming {
@@ -325,6 +645,32 @@ impl Qmp {
             })
             .map(|_| ())
             .context("execute migration incoming")
+    }
+
+    /// Nova Kata (ADR-052): receive the VM over `stream`, a connection the
+    /// shim accepted in the host's network namespace. QEMU reads an fd it is
+    /// given as a connected stream, never as a listener.
+    pub fn migration_incoming_stream(&mut self, stream: &impl AsRawFd) -> Result<()> {
+        // Both ends need return-path, which the source sets too. The block
+        // devices are activated at the resume, not at the transfer's end:
+        // a device exported for the source's copy is written until then.
+        self.qmp
+            .execute(&migrate_set_capabilities {
+                capabilities: vec![
+                    MigrationCapabilityStatus {
+                        capability: MigrationCapability::return_path,
+                        state: true,
+                    },
+                    MigrationCapabilityStatus {
+                        capability: MigrationCapability::late_block_activate,
+                        state: true,
+                    },
+                ],
+            })
+            .context("set the migration's capabilities")?;
+        self.pass_fd(stream.as_raw_fd(), MIGRATION_IN_FD)
+            .context("hand the migration's connection to QEMU")?;
+        self.execute_migration_incoming(&format!("fd:{MIGRATION_IN_FD}"))
     }
 
     pub fn hotplug_vcpus(&mut self, vcpu_cnt: u32) -> Result<u32> {
@@ -1121,7 +1467,22 @@ impl Qmp {
             netdev_frontend_args.insert("devno".to_owned(), devno.into());
             None
         } else {
-            let (bus, slot) = self.find_free_slot()?;
+            let (bus, slot) = match self.network_pins.get(&virtio_net_device.get_mac_addr()) {
+                Some((bus, slot, _modern)) => {
+                    let taken = self
+                        .pci_bridge_devices
+                        .get(bus)
+                        .map(|slots| slots.contains_key(slot))
+                        .unwrap_or(true);
+                    if taken {
+                        return Err(anyhow!(
+                            "migration_invalid: the place {bus}/{slot} of a network device is taken"
+                        ));
+                    }
+                    (bus.clone(), *slot)
+                }
+                None => self.find_free_slot()?,
+            };
             netdev_frontend_args.insert("addr".to_owned(), format!("{slot:02}").into());
             // As the golang runtime documents the vectors computation, it's
             // 2N+2 vectors, N for tx queues, N for rx queues, 1 for config,
@@ -1234,7 +1595,64 @@ impl Qmp {
         if let Some((bridge_id, slot)) = pci_hotplug {
             self.record_pci_bridge_slot(&bridge_id, slot, &frontend_id);
         }
+        self.network_macs
+            .insert(frontend_id.clone(), virtio_net_device.get_mac_addr());
+        // Hot-plugged as modern virtio, above.
+        self.network_modern.insert(frontend_id, true);
 
+        Ok(())
+    }
+
+    /// Nova Kata (ADR-044): a network device of the command line holds this
+    /// slot of the bridge.
+    pub fn record_network_device(
+        &mut self,
+        bridge_id: &str,
+        slot: i64,
+        host_dev_name: &str,
+        mac: &str,
+        modern: bool,
+    ) {
+        let frontend = format!("frontend-network-{host_dev_name}");
+        self.record_pci_bridge_slot(bridge_id, slot, &frontend);
+        self.network_macs
+            .insert(frontend.clone(), mac.to_ascii_lowercase());
+        self.network_modern.insert(frontend, modern);
+    }
+
+    /// Nova Kata (ADR-044): the inverse of hotplug_network_device. The tap
+    /// backend is deleted only after the guest has released the device;
+    /// with it QEMU closes the descriptors of the host interface.
+    pub fn hotunplug_network_device(&mut self, host_dev_name: &str) -> Result<()> {
+        let netdev_id = format!("network-{host_dev_name}");
+        let frontend_id = format!("frontend-{netdev_id}");
+
+        self.qmp
+            .execute(&qmp::device_del {
+                id: frontend_id.clone(),
+            })
+            .map_err(|e| anyhow!("device_del for network device {}: {:?}", frontend_id, e))?;
+        self.wait_for_device_deleted(&frontend_id, DEVICE_DELETED_TIMEOUT)
+            .context("hotunplug_network_device(): waiting for DEVICE_DELETED")?;
+        self.qmp
+            .execute(&qmp::netdev_del {
+                id: netdev_id.clone(),
+            })
+            .map_err(|e| anyhow!("netdev_del for network device {}: {:?}", netdev_id, e))?;
+
+        for devices in self.pci_bridge_devices.values_mut() {
+            devices.retain(|_, id| id != &frontend_id);
+        }
+        self.network_macs.remove(&frontend_id);
+        if crate::utils::uses_native_ccw_bus() {
+            if let Some(subchannel) = self.ccw_subchannel.as_mut() {
+                let _ = subchannel.remove_device(&frontend_id);
+            }
+        }
+        info!(
+            sl!(),
+            "hotunplug_network_device(): successfully removed {}", frontend_id
+        );
         Ok(())
     }
 
@@ -1256,6 +1674,27 @@ impl Qmp {
         }
 
         Err(anyhow!("no target device found"))
+    }
+
+    /// Nova Kata (ADR-058): the PCI path of the device in `slot` of the
+    /// bridge `bridge_id`, from the bridge's own place. A VM that waits for
+    /// an incoming migration has run no firmware, so its bridges have no
+    /// bus numbers yet and query-pci lists nothing behind them.
+    fn pci_path_on_bridge(&mut self, bridge_id: &str, slot: i64) -> Result<PciPath> {
+        let mut path = vec![];
+        let pci = self.qmp.execute(&qapi_qmp::query_pci {})?;
+        for pci_info in pci.iter() {
+            if get_pci_path_by_qdev_id(&pci_info.devices, bridge_id, &mut path).is_some() {
+                path.push(slot);
+                let text = path
+                    .iter()
+                    .map(|num| format!("{num:02x}"))
+                    .collect::<Vec<String>>()
+                    .join("/");
+                return PciPath::try_from(text.as_str());
+            }
+        }
+        Err(anyhow!("bridge {bridge_id} not found"))
     }
 
     /// Execute device_add for a block device. On failure, automatically
@@ -1395,6 +1834,8 @@ impl Qmp {
         physical_block_size: u32,
         source: &BlockSourceFormat,
         iothread: Option<&str>,
+        io_limits: Option<&BlockIoLimits>,
+        serial: Option<&str>,
     ) -> Result<(Option<PciPath>, Option<String>)> {
         // `blockdev-add`
         let node_name = block_node_name(index);
@@ -1537,6 +1978,11 @@ impl Qmp {
         if physical_block_size > 0 {
             blkdev_add_args.insert("physical_block_size".to_owned(), physical_block_size.into());
         }
+        // Nova Kata (ADR-058): the disk's serial, which the guest's
+        // /dev/disk/by-id names it by, as a cold-plugged disk has it.
+        if let Some(serial) = serial.filter(|serial| !serial.is_empty()) {
+            blkdev_add_args.insert("serial".to_owned(), serial.to_owned().into());
+        }
 
         if block_driver == VIRTIO_SCSI {
             // Helper closure to decode a flattened u16 SCSI index into an (ID, LUN) pair.
@@ -1573,6 +2019,7 @@ impl Qmp {
                 "scsi-hd",
                 blkdev_add_args,
             )?;
+            self.set_block_io_limits(&node_name, &node_name, io_limits)?;
 
             info!(
                 sl!(),
@@ -1631,6 +2078,13 @@ impl Qmp {
                 }
                 return Err(e);
             }
+            let backend = virtio_block_backend(&node_name);
+            if let Err(e) = self.set_block_io_limits(&node_name, &backend, io_limits) {
+                if let Some(ref mut sub) = self.ccw_subchannel {
+                    let _ = sub.remove_device(&node_name);
+                }
+                return Err(e);
+            }
 
             info!(
                 sl!(),
@@ -1639,7 +2093,26 @@ impl Qmp {
 
             Ok((None, Some(ccw_addr)))
         } else {
-            let (bus, slot) = match self.find_free_slot() {
+            // Nova Kata (ADR-058): on a migration's destination the device
+            // takes the place it had on the source; the VM's state names it.
+            let pinned = match self.block_pins.get(&index) {
+                Some((bus, slot)) => {
+                    let taken = self
+                        .pci_bridge_devices
+                        .get(bus)
+                        .map(|slots| slots.contains_key(slot))
+                        .unwrap_or(true);
+                    if taken {
+                        Err(anyhow!(
+                            "migration_invalid: the place {bus}/{slot} of a block device is taken"
+                        ))
+                    } else {
+                        Ok((bus.clone(), *slot))
+                    }
+                }
+                None => self.find_free_slot(),
+            };
+            let (bus, slot) = match pinned {
                 Ok(value) => value,
                 Err(err) => {
                     if self
@@ -1683,10 +2156,16 @@ impl Qmp {
                 block_driver,
                 blkdev_add_args,
             )?;
+            let backend = virtio_block_backend(&node_name);
+            self.set_block_io_limits(&node_name, &backend, io_limits)?;
 
-            let pci_path = self
-                .get_device_by_qdev_id(&node_name)
-                .context("get device by qdev_id failed")?;
+            let pci_path = match self.get_device_by_qdev_id(&node_name) {
+                Ok(path) => path,
+                Err(_) if self.block_pins.contains_key(&index) => self
+                    .pci_path_on_bridge(&bus, slot)
+                    .context("get device by its bridge failed")?,
+                Err(err) => return Err(err.context("get device by qdev_id failed")),
+            };
             self.record_pci_bridge_slot(&bus, slot, &node_name);
             info!(
                 sl!(),
@@ -1708,6 +2187,61 @@ impl Qmp {
             })
             .map(|_| ())
             .map_err(|e| anyhow!("block_resize for {}: {:?}", node_name, e))
+    }
+
+    /// Gives a block device its own limits (openstack-nova-kata ADR-051) as
+    /// libvirt gives a disk its <iotune>: block_set_io_throttle on the device,
+    /// in a throttle group of its own, right after device_add. The node graph
+    /// stays as it is (the raw node that growth resizes remains the device's
+    /// root). The group belongs to the device's block backend and goes with
+    /// device_del. If the limits cannot be set the device is removed again
+    /// and the attachment fails: it never stays without its limits.
+    ///
+    /// `backend` is what holds the block backend: a SCSI disk itself, or the
+    /// child of a virtio device's proxy, which has none of its own.
+    fn set_block_io_limits(
+        &mut self,
+        node_name: &str,
+        backend: &str,
+        io_limits: Option<&BlockIoLimits>,
+    ) -> Result<()> {
+        let Some(limits) = io_limits else {
+            return Ok(());
+        };
+        let mut throttle = block_io_throttle(node_name, limits);
+        throttle.id = Some(backend.to_owned());
+        info!(sl!(), "set_block_io_limits(): {:?}", throttle);
+        let error = match self.qmp.execute(&qmp::block_set_io_throttle(throttle)) {
+            Ok(_) => return Ok(()),
+            Err(e) => anyhow!(
+                "volume_qos: block_set_io_throttle for {}: {:?}",
+                node_name,
+                e
+            ),
+        };
+        let rollback = (|| -> Result<()> {
+            self.qmp
+                .execute(&qmp::device_del {
+                    id: node_name.to_owned(),
+                })
+                .map_err(|e| anyhow!("device_del: {:?}", e))?;
+            self.wait_for_device_deleted(node_name, DEVICE_DELETED_TIMEOUT)?;
+            self.qmp
+                .execute(&qapi_qmp::blockdev_del {
+                    node_name: node_name.to_owned(),
+                })
+                .map_err(|e| anyhow!("blockdev_del: {:?}", e))?;
+            self.remove_block_fdsets(node_name);
+            Ok(())
+        })();
+        match rollback {
+            Ok(()) => Err(error),
+            // The node keeps its fdsets, so its name is not reused, and the
+            // error says the device is still in the VM.
+            Err(rollback) => Err(error.context(format!(
+                "volume_qos: device {node_name} without its limits could not be removed: {rollback:?}"
+            ))),
+        }
     }
 
     /// Hotunplug block device.
@@ -2043,11 +2577,176 @@ pub fn get_qmp_socket_path(sid: &str) -> String {
     }
 }
 
+/// QMP block_set_io_throttle of a device's limits, with libvirt's mapping of
+/// its <iotune> keys (qemuMonitorJSONSetBlockIoThrottle). A key that is
+/// absent is 0 (no limit) or left out.
+#[allow(deprecated)]
+fn block_io_throttle(qdev_id: &str, limits: &BlockIoLimits) -> qmp::BlockIOThrottle {
+    // Values are at most 10^15 (BlockIoLimits), so they fit an i64.
+    let value = |v: Option<u64>| v.map(|v| v as i64);
+    qmp::BlockIOThrottle {
+        device: None,
+        id: Some(qdev_id.to_owned()),
+        group: Some(format!("nova-qos-{qdev_id}")),
+        bps: value(limits.total_bytes_sec).unwrap_or(0),
+        bps_rd: value(limits.read_bytes_sec).unwrap_or(0),
+        bps_wr: value(limits.write_bytes_sec).unwrap_or(0),
+        iops: value(limits.total_iops_sec).unwrap_or(0),
+        iops_rd: value(limits.read_iops_sec).unwrap_or(0),
+        iops_wr: value(limits.write_iops_sec).unwrap_or(0),
+        bps_max: value(limits.total_bytes_sec_max),
+        bps_rd_max: value(limits.read_bytes_sec_max),
+        bps_wr_max: value(limits.write_bytes_sec_max),
+        iops_max: value(limits.total_iops_sec_max),
+        iops_rd_max: value(limits.read_iops_sec_max),
+        iops_wr_max: value(limits.write_iops_sec_max),
+        iops_size: value(limits.size_iops_sec),
+        bps_max_length: None,
+        bps_rd_max_length: None,
+        bps_wr_max_length: None,
+        iops_max_length: None,
+        iops_rd_max_length: None,
+        iops_wr_max_length: None,
+    }
+}
+
+#[cfg(test)]
+mod nova_volume_qos_tests {
+    use super::*;
+
+    #[test]
+    fn a_virtio_disks_limits_go_to_its_backend() {
+        assert_eq!(
+            virtio_block_backend("drive-3"),
+            "/machine/peripheral/drive-3/virtio-backend"
+        );
+    }
+    use std::collections::HashMap;
+
+    fn limits(pairs: &[(&str, &str)]) -> BlockIoLimits {
+        let metadata: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| (format!("{}{k}", crate::VOLUME_QOS_PREFIX), v.to_string()))
+            .collect();
+        BlockIoLimits::from_volume_metadata(&metadata)
+            .unwrap()
+            .unwrap()
+    }
+
+    #[test]
+    fn nova_volume_qos_qmp_all_keys() {
+        let throttle = block_io_throttle(
+            "drive-3",
+            &limits(&[
+                ("read_bytes_sec", "1000"),
+                ("write_bytes_sec", "2000"),
+                ("read_iops_sec", "10"),
+                ("write_iops_sec", "20"),
+                ("read_bytes_sec_max", "3000"),
+                ("write_bytes_sec_max", "4000"),
+                ("read_iops_sec_max", "30"),
+                ("write_iops_sec_max", "40"),
+                ("size_iops_sec", "4096"),
+            ]),
+        );
+        assert_eq!(
+            serde_json::to_value(&throttle).unwrap(),
+            serde_json::json!({
+                "id": "drive-3", "group": "nova-qos-drive-3",
+                "bps": 0, "bps_rd": 1000, "bps_wr": 2000,
+                "iops": 0, "iops_rd": 10, "iops_wr": 20,
+                "bps_rd_max": 3000, "bps_wr_max": 4000,
+                "iops_rd_max": 30, "iops_wr_max": 40, "iops_size": 4096
+            })
+        );
+    }
+
+    #[test]
+    fn nova_volume_qos_qmp_totals() {
+        let throttle = block_io_throttle(
+            "drive-1",
+            &limits(&[
+                ("total_bytes_sec", "1048576"),
+                ("total_bytes_sec_max", "2097152"),
+                ("total_iops_sec", "100"),
+                ("total_iops_sec_max", "200"),
+            ]),
+        );
+        assert_eq!(
+            serde_json::to_value(&throttle).unwrap(),
+            serde_json::json!({
+                "id": "drive-1", "group": "nova-qos-drive-1",
+                "bps": 1048576, "bps_rd": 0, "bps_wr": 0,
+                "iops": 100, "iops_rd": 0, "iops_wr": 0,
+                "bps_max": 2097152, "iops_max": 200
+            })
+        );
+    }
+}
+
+/// The QOM path of what holds a virtio disk's block backend, as libvirt names
+/// it: QEMU answers the proxy's id with "Device does not have a block device
+/// backend".
+fn virtio_block_backend(qdev_id: &str) -> String {
+    format!("/machine/peripheral/{qdev_id}/virtio-backend")
+}
+
 /// Generate a blockdev node name based on the given index.
 const BLOCK_NODE_PREFIX: &str = "drive-";
 
-fn block_node_name(index: u64) -> String {
+pub(crate) fn block_node_name(index: u64) -> String {
     format!("{BLOCK_NODE_PREFIX}{index}")
+}
+
+// Nova Kata (ADR-052): the names of a block copy's parts, by the device's
+// index: the destination's export, the source's node of it and its job.
+const JOB_PREFIX: &str = "copy-";
+
+fn export_name(index: u64) -> String {
+    format!("block-{index}")
+}
+
+fn mirror_node_name(index: u64) -> String {
+    format!("mirror-{index}")
+}
+
+fn job_name(index: u64) -> String {
+    format!("{JOB_PREFIX}{index}")
+}
+
+/// blockdev-mirror with target-is-zero, which qapi-qmp 0.15 lacks.
+#[derive(serde::Serialize)]
+struct BlockdevMirrorOfBlank {
+    #[serde(rename = "job-id")]
+    job_id: String,
+    device: String,
+    target: String,
+    sync: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    speed: Option<i64>,
+    #[serde(rename = "auto-dismiss")]
+    auto_dismiss: bool,
+    #[serde(rename = "target-is-zero")]
+    target_is_zero: bool,
+}
+
+impl qapi_spec::Command for BlockdevMirrorOfBlank {
+    const NAME: &'static str = "blockdev-mirror";
+    const ALLOW_OOB: bool = false;
+    type Ok = qapi_spec::Empty;
+}
+
+/// A mirror job of a block copy, as query-block-jobs has it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MirrorJob {
+    pub index: u64,
+    /// The mirror converged: the target has every block, and follows.
+    pub ready: bool,
+    /// The job ended, with `error` if it failed; it waits to be dismissed.
+    pub concluded: bool,
+    pub offset: u64,
+    pub len: u64,
+    pub error: String,
 }
 
 #[cfg(test)]
@@ -2160,5 +2859,246 @@ mod tests {
             collect_block_fdsets(fdsets),
             HashMap::from([("drive-2".to_string(), vec![7, 8])])
         );
+    }
+}
+
+// SPDX-License-Identifier: Apache-2.0
+// Candidate included inside qemu::qmp; callers must hold native device ownership.
+
+fn validate_block_growth(current: i64, host_bytes: u64, requested: u64) -> Result<i64> {
+    let requested = i64::try_from(requested).context("block growth exceeds QMP size range")?;
+    if current <= 0 || requested <= 0 || requested % 512 != 0 {
+        return Err(anyhow!(
+            "block growth requires positive sector-aligned capacity"
+        ));
+    }
+    if requested < current {
+        return Err(anyhow!("block shrink is unsupported"));
+    }
+    // QMP must refresh an already-grown backend, never resize storage on behalf
+    // of Cinder. Exact agreement also refuses a stale, smaller concurrent event.
+    if host_bytes != requested as u64 {
+        return Err(anyhow!("host capacity differs from requested block growth"));
+    }
+    Ok(requested)
+}
+
+/// Kata passes raw block sources to QEMU by file descriptor, so the node's file
+/// is "/dev/fdset/<id>" rather than the host device path.
+fn growth_fdset_id(file: &str) -> Result<i64> {
+    let id = file
+        .strip_prefix("/dev/fdset/")
+        .ok_or_else(|| anyhow!("block growth node is not backed by a shim-passed descriptor"))?;
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(anyhow!("block growth node has an invalid fdset path"));
+    }
+    id.parse().context("block growth fdset id")
+}
+
+/// An fdset of QEMU: its id, and the number and opaque string of each of its
+/// descriptors.
+type FdSet = (i64, Vec<(i64, Option<String>)>);
+
+/// The fdset must hold exactly the one descriptor the shim registered as this
+/// node's raw block source; returns that descriptor's number inside QEMU.
+fn growth_source_fd(fdsets: &[FdSet], node_name: &str, fdset_id: i64) -> Result<i64> {
+    let expected = block_fd_opaque(node_name, "block-source");
+    let mut matching = fdsets.iter().filter(|(id, _)| *id == fdset_id);
+    let (_, fds) = matching
+        .next()
+        .ok_or_else(|| anyhow!("block growth fdset is absent"))?;
+    if matching.next().is_some() {
+        return Err(anyhow!("block growth fdset id is ambiguous"));
+    }
+    match fds.as_slice() {
+        [(fd, Some(opaque))] if *opaque == expected && *fd >= 0 => Ok(*fd),
+        _ => Err(anyhow!(
+            "block growth fdset is not this node's raw block source"
+        )),
+    }
+}
+
+impl Qmp {
+    fn owned_raw_block_capacity(
+        &mut self,
+        index: u64,
+        qemu_pid: u32,
+        major: i64,
+        minor: i64,
+    ) -> Result<i64> {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let name = block_node_name(index);
+        let nodes = self
+            .qmp
+            .execute(&qmp::query_named_block_nodes { flat: Some(true) })?;
+        let mut owned = nodes
+            .into_iter()
+            .filter(|node| node.node_name.as_deref() == Some(&name));
+        let node = owned.next().context("block growth node is absent")?;
+        if owned.next().is_some()
+            || node.drv != "raw"
+            || node.ro
+            || node.encrypted
+            || node.backing_file.is_some()
+            || node.backing_file_depth != 0
+            || node.image.base.filename != node.file
+        {
+            return Err(anyhow!(
+                "block growth requires a unique writable raw node without backing chain"
+            ));
+        }
+        let fdset_id = growth_fdset_id(&node.file)?;
+        // Both the live QMP state and the shim's own registration must name
+        // this fdset for this node.
+        if self.block_fdsets.get(&name).map(Vec::as_slice) != Some(&[fdset_id][..]) {
+            return Err(anyhow!(
+                "block growth fdset is not registered for this node"
+            ));
+        }
+        let fdsets: Vec<FdSet> = self
+            .qmp
+            .execute(&qmp::query_fdsets {})
+            .context("query QEMU fdsets for block growth")?
+            .into_iter()
+            .map(|set| {
+                (
+                    set.fdset_id,
+                    set.fds.into_iter().map(|fd| (fd.fd, fd.opaque)).collect(),
+                )
+            })
+            .collect();
+        let fd = growth_source_fd(&fdsets, &name, fdset_id)?;
+        // The descriptor QEMU actually holds must be the owned host device.
+        let held = std::fs::metadata(format!("/proc/{qemu_pid}/fd/{fd}"))
+            .context("inspect QEMU block growth descriptor")?;
+        if !held.file_type().is_block_device()
+            || libc::major(held.rdev()) as i64 != major
+            || libc::minor(held.rdev()) as i64 != minor
+        {
+            return Err(anyhow!(
+                "QEMU block growth descriptor is not the owned host device"
+            ));
+        }
+        Ok(node.image.base.virtual_size)
+    }
+
+    /// Refresh capacity of an existing native raw block device after backend
+    /// growth. The caller must obtain host_bytes and the device number from the
+    /// exact owned mapping under the same attachment lock; an arbitrary path or
+    /// tenant size is not ownership evidence. This method does not grow
+    /// filesystems or Cinder RBD.
+    pub fn grow_block_device(
+        &mut self,
+        index: u64,
+        qemu_pid: u32,
+        major: i64,
+        minor: i64,
+        host_bytes: u64,
+        requested: u64,
+    ) -> Result<()> {
+        let current = self.owned_raw_block_capacity(index, qemu_pid, major, minor)?;
+        let size = validate_block_growth(current, host_bytes, requested)?;
+        if current == size {
+            return Ok(());
+        }
+        self.qmp
+            .execute(&qmp::block_resize {
+                device: None,
+                node_name: Some(block_node_name(index)),
+                size,
+            })
+            .context("QMP block growth outcome may be uncertain; retain attachment")?;
+        if self.owned_raw_block_capacity(index, qemu_pid, major, minor)? != size {
+            return Err(anyhow!(
+                "QMP block growth capacity not confirmed; retain attachment"
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod nova_block_growth_tests {
+    use super::*;
+
+    #[test]
+    fn growth_and_equal_capacity_replay() {
+        assert_eq!(validate_block_growth(512, 1024, 1024).unwrap(), 1024);
+        assert_eq!(validate_block_growth(1024, 1024, 1024).unwrap(), 1024);
+    }
+
+    #[test]
+    fn refuse_shrink_and_stale_backend_observation() {
+        for (current, host, requested) in [
+            (1024, 1024, 512),
+            (512, 512, 1024),
+            (512, 2048, 1024),
+            (2048, 2048, 1024),
+        ] {
+            assert!(validate_block_growth(current, host, requested).is_err());
+        }
+    }
+
+    #[test]
+    fn refuse_unknown_unaligned_and_overflow_capacity() {
+        for (current, host, requested) in [
+            (0, 512, 512),
+            (-1, 512, 512),
+            (512, 0, 0),
+            (512, 513, 513),
+            (512, u64::MAX, u64::MAX),
+        ] {
+            assert!(validate_block_growth(current, host, requested).is_err());
+        }
+    }
+
+    #[test]
+    fn fdset_path_is_the_only_accepted_node_file() {
+        assert_eq!(growth_fdset_id("/dev/fdset/7").unwrap(), 7);
+        for file in [
+            "/dev/sdc",
+            "/dev/fdset/",
+            "/dev/fdset/-1",
+            "/dev/fdset/7/x",
+            "/dev/fdset/ 7",
+            "fdset/7",
+        ] {
+            assert!(growth_fdset_id(file).is_err(), "{}", file);
+        }
+    }
+
+    #[test]
+    fn source_fd_requires_the_nodes_single_block_source() {
+        let own = Some(block_fd_opaque("drive-3", "block-source"));
+        let sets = vec![
+            (7, vec![(41, own.clone())]),
+            (
+                8,
+                vec![(42, Some(block_fd_opaque("drive-4", "block-source")))],
+            ),
+        ];
+        assert_eq!(growth_source_fd(&sets, "drive-3", 7).unwrap(), 41);
+        // Another node's fdset, a missing set, or a mislabeled descriptor.
+        assert!(growth_source_fd(&sets, "drive-3", 8).is_err());
+        assert!(growth_source_fd(&sets, "drive-3", 9).is_err());
+        for fds in [
+            vec![],
+            vec![(41, None)],
+            vec![(41, own.clone()), (43, own.clone())],
+            vec![(41, Some(block_fd_opaque("drive-3", "vmdk-extent-0")))],
+            vec![(-1, own.clone())],
+        ] {
+            assert!(
+                growth_source_fd(&[(7, fds.clone())], "drive-3", 7).is_err(),
+                "{:?}",
+                fds
+            );
+        }
+        assert!(growth_source_fd(
+            &[(7, vec![(41, own.clone())]), (7, vec![(41, own)])],
+            "drive-3",
+            7
+        )
+        .is_err());
     }
 }

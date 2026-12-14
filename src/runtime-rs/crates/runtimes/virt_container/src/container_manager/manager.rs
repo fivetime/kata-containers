@@ -136,6 +136,18 @@ impl ContainerManager for VirtContainerManager {
             .track(&config.container_id, &config.bundle, &spec)
             .await;
 
+        // Nova Kata (ADR-064): a VMM that receives its devices with the VM
+        // opens them itself, so they are in its tree before the VM comes.
+        let toml_config = self.resource_manager.config().await;
+        if super::container::receives_devices(&spec, &toml_config) {
+            let disks = resource::volume::direct_volume::host_disks(&config.rootfs_mounts, &spec)
+                .context("the disks of the VM that arrives")?;
+            self.hypervisor
+                .migration_admit_disks(disks)
+                .await
+                .context("admit the disks of the VM that arrives")?;
+        }
+
         let mut containers = self.containers.write().await;
         if let Err(e) = container.create(spec).await {
             if let Err(inner_e) = container.cleanup().await {
@@ -469,6 +481,35 @@ impl ContainerManager for VirtContainerManager {
 
     #[instrument]
     async fn update_container(&self, req: UpdateRequest) -> Result<()> {
+        if let Some(update) = super::live_network::parse(&req)? {
+            let containers = self.containers.read().await;
+            let container = containers
+                .get(&req.container_id)
+                .ok_or_else(|| Error::ContainerNotFound(req.container_id.clone()))?;
+            return container.update_live_network(update).await;
+        }
+        if let Some(growth) = super::root_growth::parse(&req)? {
+            let containers = self.containers.read().await;
+            let container = containers
+                .get(&req.container_id)
+                .ok_or_else(|| Error::ContainerNotFound(req.container_id.clone()))?;
+            return container.grow_root(growth).await;
+        }
+        if let Some(growth) = super::live_volume_growth::parse(&req)? {
+            let containers = self.containers.read().await;
+            let container = containers
+                .get(&req.container_id)
+                .ok_or_else(|| Error::ContainerNotFound(req.container_id.clone()))?;
+            return container.grow_live_volume(growth).await;
+        }
+        if let Some(volume) = super::live_volume::parse(&req)? {
+            let containers = self.containers.read().await;
+            let container = containers
+                .get(&req.container_id)
+                .ok_or_else(|| Error::ContainerNotFound(req.container_id.clone()))?;
+            return container.attach_live_volume(volume).await;
+        }
+        req.ensure_resource_only()?;
         let resource = serde_json::from_slice::<oci::LinuxResources>(&req.value)
             .context("deserialize LinuxResource")?;
         let containers = self.containers.read().await;

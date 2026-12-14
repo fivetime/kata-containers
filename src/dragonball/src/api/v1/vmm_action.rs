@@ -48,6 +48,8 @@ pub use crate::device_manager::net_dev_mgr::{
 #[cfg(feature = "virtio-rng")]
 pub use crate::device_manager::rng_dev_mgr::{RngDeviceConfigInfo, RngDeviceError};
 
+#[cfg(feature = "virtio-pmem")]
+pub use crate::device_manager::pmem_dev_mgr::{PmemDeviceConfigInfo, PmemDeviceError};
 #[cfg(feature = "host-device")]
 use crate::device_manager::vfio_dev_mgr::{HostDeviceConfig, VfioDeviceError};
 #[cfg(feature = "virtio-vsock")]
@@ -156,6 +158,11 @@ pub enum VmmActionError {
     /// Rng device related errors.
     #[error("virtio-rng device error: {0}")]
     Rng(#[source] RngDeviceError),
+
+    #[cfg(feature = "virtio-pmem")]
+    /// Pmem device related errors.
+    #[error("virtio-pmem device error: {0}")]
+    Pmem(#[source] PmemDeviceError),
     /// Setup tracing Failed.
     #[error("Setup tracing failed: {0}")]
     SetupTracingFailed(#[source] TraceError),
@@ -270,10 +277,32 @@ pub enum VmmAction {
     /// Remove a new block device for according to given drive_id
     RemoveBlockDevice(String),
 
+    #[cfg(any(
+        feature = "virtio-net",
+        feature = "vhost-net",
+        feature = "vhost-user-net"
+    ))]
+    /// Nova Kata (ADR-044): ask the guest to release the network device of
+    /// the given iface id.
+    PrepareRemoveNetworkDevice(String),
+
+    #[cfg(any(
+        feature = "virtio-net",
+        feature = "vhost-net",
+        feature = "vhost-user-net"
+    ))]
+    /// Nova Kata (ADR-044): remove the network device of the given iface id.
+    RemoveNetworkDevice(String),
+
     #[cfg(any(feature = "virtio-blk", feature = "vhost-user-blk"))]
     /// Update a block device, after microVM start. Currently, the only updatable properties
     /// are the RX and TX rate limiters.
     UpdateBlockDevice(BlockDeviceConfigUpdateInfo),
+
+    #[cfg(any(feature = "virtio-blk", feature = "vhost-user-blk"))]
+    /// Show the guest the new capacity, in bytes, of a block device whose
+    /// host device has grown (openstack-nova-kata ADR-033).
+    ResizeBlockDevice(String, u64),
 
     #[cfg(any(
         feature = "virtio-net",
@@ -325,6 +354,11 @@ pub enum VmmAction {
     /// Add a new rng device or update one that already exists using the `RngDeviceConfigInfo`
     /// as input. This action can only be called before the microVM has booted.
     InsertRngDevice(RngDeviceConfigInfo),
+
+    #[cfg(feature = "virtio-pmem")]
+    /// Add a new pmem device or update one using the `PmemDeviceConfigInfo` as input. This
+    /// action can only be called before the microVM has booted.
+    InsertPmemDevice(PmemDeviceConfigInfo),
 
     #[cfg(feature = "host-device")]
     /// Add a VFIO assignment host device or update that already exists
@@ -474,8 +508,28 @@ impl VmmService {
                 self.update_blk_rate_limiters(vmm, blk_update)
             }
             #[cfg(any(feature = "virtio-blk", feature = "vhost-user-blk"))]
+            VmmAction::ResizeBlockDevice(drive_id, requested) => {
+                self.resize_block_device(vmm, &drive_id, requested)
+            }
+            #[cfg(any(feature = "virtio-blk", feature = "vhost-user-blk"))]
             VmmAction::RemoveBlockDevice(drive_id) => {
                 self.remove_block_device(vmm, event_mgr, &drive_id)
+            }
+            #[cfg(any(
+                feature = "virtio-net",
+                feature = "vhost-net",
+                feature = "vhost-user-net"
+            ))]
+            VmmAction::PrepareRemoveNetworkDevice(iface_id) => {
+                self.prepare_remove_network_device(vmm, &iface_id)
+            }
+            #[cfg(any(
+                feature = "virtio-net",
+                feature = "vhost-net",
+                feature = "vhost-user-net"
+            ))]
+            VmmAction::RemoveNetworkDevice(iface_id) => {
+                self.remove_network_device(vmm, event_mgr, &iface_id)
             }
             #[cfg(any(
                 feature = "virtio-net",
@@ -510,6 +564,8 @@ impl VmmService {
             }
             #[cfg(feature = "virtio-rng")]
             VmmAction::InsertRngDevice(rng_cfg) => self.add_rng_device(vmm, event_mgr, rng_cfg),
+            #[cfg(feature = "virtio-pmem")]
+            VmmAction::InsertPmemDevice(pmem_cfg) => self.add_pmem_device(vmm, event_mgr, pmem_cfg),
             #[cfg(feature = "host-device")]
             VmmAction::InsertHostDevice(mut hostdev_cfg) => {
                 self.add_vfio_device(vmm, &mut hostdev_cfg)
@@ -868,6 +924,21 @@ impl VmmService {
     #[cfg(any(feature = "virtio-blk", feature = "vhost-user-blk"))]
     /// Updates configuration for an emulated net device as described in `config`.
     #[instrument(skip(self))]
+    #[cfg(any(feature = "virtio-blk", feature = "vhost-user-blk"))]
+    fn resize_block_device(
+        &mut self,
+        vmm: &mut Vmm,
+        drive_id: &str,
+        requested: u64,
+    ) -> VmmRequestResult {
+        let vm = vmm.get_vm_mut().ok_or(VmmActionError::InvalidVMID)?;
+        vm.device_manager_mut()
+            .block_manager
+            .resize_device(drive_id, requested)
+            .map(|_| VmmData::Empty)
+            .map_err(VmmActionError::Block)
+    }
+
     fn update_blk_rate_limiters(
         &mut self,
         vmm: &mut Vmm,
@@ -963,6 +1034,57 @@ impl VmmService {
         vm.device_manager_mut()
             .net_manager
             .insert_device(ctx, config)
+            .map(|_| VmmData::Empty)
+            .map_err(VmmActionError::Network)
+    }
+
+    // Nova Kata (ADR-044): as prepare_remove_block_device.
+    #[cfg(any(
+        feature = "virtio-net",
+        feature = "vhost-net",
+        feature = "vhost-user-net"
+    ))]
+    fn prepare_remove_network_device(&mut self, vmm: &mut Vmm, iface_id: &str) -> VmmRequestResult {
+        let vm = vmm.get_vm_mut().ok_or(VmmActionError::InvalidVMID)?;
+        let ctx = vm.create_device_op_context(None).map_err(|e| {
+            if let StartMicroVmError::MicroVMAlreadyRunning = e {
+                VmmActionError::Network(NetworkDeviceError::UpdateNotAllowedPostBoot)
+            } else if let StartMicroVmError::UpcallServerNotReady = e {
+                VmmActionError::UpcallServerNotReady
+            } else {
+                VmmActionError::StartMicroVm(e)
+            }
+        })?;
+
+        let (sender, receiver) = mpsc::channel();
+
+        vm.device_manager_mut()
+            .net_manager
+            .prepare_remove_device(&ctx, iface_id, sender.clone())
+            .map(|_| VmmData::SyncHotplug((sender, receiver)))
+            .map_err(VmmActionError::Network)
+    }
+
+    // Nova Kata (ADR-044): as remove_block_device.
+    #[cfg(any(
+        feature = "virtio-net",
+        feature = "vhost-net",
+        feature = "vhost-user-net"
+    ))]
+    fn remove_network_device(
+        &mut self,
+        vmm: &mut Vmm,
+        event_mgr: &mut EventManager,
+        iface_id: &str,
+    ) -> VmmRequestResult {
+        let vm = vmm.get_vm_mut().ok_or(VmmActionError::InvalidVMID)?;
+        let ctx = vm
+            .create_device_op_context(Some(event_mgr.epoll_manager()))
+            .map_err(|_| VmmActionError::Network(NetworkDeviceError::UpdateNotAllowedPostBoot))?;
+
+        vm.device_manager_mut()
+            .net_manager
+            .remove_device(ctx, iface_id)
             .map(|_| VmmData::Empty)
             .map_err(VmmActionError::Network)
     }
@@ -1253,6 +1375,39 @@ impl VmmService {
             .insert_or_update_device(ctx, config)
             .map(|_| VmmData::Empty)
             .map_err(VmmActionError::Rng)
+    }
+
+    #[cfg(feature = "virtio-pmem")]
+    #[instrument(skip(self, event_mgr))]
+    fn add_pmem_device(
+        &mut self,
+        vmm: &mut Vmm,
+        event_mgr: &mut EventManager,
+        config: PmemDeviceConfigInfo,
+    ) -> VmmRequestResult {
+        let vm = vmm.get_vm_mut().ok_or(VmmActionError::InvalidVMID)?;
+
+        if vm.is_vm_initialized() {
+            return Err(VmmActionError::Pmem(
+                PmemDeviceError::UpdateNotAllowedPostBoot,
+            ));
+        }
+
+        let ctx = vm
+            .create_device_op_context(Some(event_mgr.epoll_manager()))
+            .map_err(|e| {
+                if let StartMicroVmError::UpcallServerNotReady = e {
+                    VmmActionError::UpcallServerNotReady
+                } else {
+                    VmmActionError::StartMicroVm(e)
+                }
+            })?;
+
+        vm.device_manager_mut()
+            .pmem_manager
+            .insert_or_update_device(ctx, config)
+            .map(|_| VmmData::Empty)
+            .map_err(VmmActionError::Pmem)
     }
 }
 

@@ -34,6 +34,8 @@ pub struct ContainerInner {
     pub(crate) rootfs: Vec<Arc<dyn Rootfs>>,
     pub(crate) volumes: Vec<Arc<dyn Volume>>,
     pub(crate) devices: Vec<String>, // device ids of devices hotplugged to the container
+    pub(crate) live_growth: HashMap<String, super::live_volume_growth::PendingGrowth>,
+    pub(crate) live_volumes: HashMap<String, super::live_volume::PendingVolume>,
     pub(crate) linux_resources: Option<LinuxResources>,
     removed_from_agent: bool,
 }
@@ -53,6 +55,8 @@ impl ContainerInner {
             rootfs: vec![],
             volumes: vec![],
             devices: vec![],
+            live_volumes: HashMap::new(),
+            live_growth: HashMap::new(),
             linux_resources,
             removed_from_agent: false,
         }
@@ -160,6 +164,23 @@ impl ContainerInner {
 
         self.set_state(ProcessStatus::Running).await;
 
+        Ok(())
+    }
+
+    /// Nova Kata (ADR-052): the container runs in a guest that arrived by
+    /// a live migration; it is taken over, not started.
+    pub(crate) async fn adopt_container(&mut self, paused: bool) -> Result<()> {
+        self.check_state(vec![ProcessStatus::Created])
+            .await
+            .context("check state")?;
+        // The guest arrived with the container as the source had it; the
+        // agent in it knows the container as such too.
+        self.set_state(if paused {
+            ProcessStatus::Paused
+        } else {
+            ProcessStatus::Running
+        })
+        .await;
         Ok(())
     }
 
@@ -517,6 +538,18 @@ mod tests {
         async fn set_guest_date_time(
             &self,
             _: agent::SetGuestDateTimeRequest,
+        ) -> Result<agent::Empty> {
+            unimplemented!()
+        }
+        async fn attach_block_device(
+            &self,
+            _: agent::AttachBlockDeviceRequest,
+        ) -> Result<agent::Empty> {
+            unimplemented!()
+        }
+        async fn detach_block_device(
+            &self,
+            _: agent::DetachBlockDeviceRequest,
         ) -> Result<agent::Empty> {
             unimplemented!()
         }

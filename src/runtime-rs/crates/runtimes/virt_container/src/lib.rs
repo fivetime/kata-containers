@@ -17,6 +17,7 @@ pub(crate) const UNKNOWN_EXIT_STATUS: i32 = 255;
 mod container_manager;
 pub mod factory;
 pub mod health_check;
+mod live_migration;
 pub mod oom;
 pub mod sandbox;
 pub mod sandbox_persist;

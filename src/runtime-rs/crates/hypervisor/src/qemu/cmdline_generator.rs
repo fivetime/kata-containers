@@ -24,9 +24,9 @@ use serde_json;
 use std::collections::HashMap;
 use std::fmt::{Display, Write};
 use std::fs::{read_to_string, File, OpenOptions};
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::str;
 use tokio;
@@ -727,6 +727,7 @@ struct MemoryBackendFile {
     size: u64,
     share: bool,
     readonly: bool,
+    private_copy: bool,
     prealloc: bool,
 }
 
@@ -738,6 +739,7 @@ impl MemoryBackendFile {
             size,
             share: false,
             readonly: false,
+            private_copy: false,
             prealloc: false,
         }
     }
@@ -749,6 +751,13 @@ impl MemoryBackendFile {
 
     fn set_readonly(&mut self, readonly: bool) -> &mut Self {
         self.readonly = readonly;
+        self
+    }
+
+    /// The file is opened for reading only and the memory is writable: what
+    /// is written to it stays in this process.
+    fn set_private_copy(&mut self, private_copy: bool) -> &mut Self {
+        self.private_copy = private_copy;
         self
     }
 
@@ -775,6 +784,9 @@ impl ToQemuParams for MemoryBackendFile {
             "readonly={}",
             if self.readonly { "on" } else { "off" }
         ));
+        if self.private_copy {
+            params.push("rom=off".to_owned());
+        }
 
         Ok(vec!["-object".to_owned(), params.join(",")])
     }
@@ -826,15 +838,24 @@ impl ToQemuParams for TcpSocketOpts {
 
 #[derive(Debug)]
 struct UnixSocketOpts {
-    // 'path' is a required parameter for a unix socket
-    path: String,
+    // The shim's listener, or its connection, which QEMU inherits: QEMU
+    // reaches no socket of the host by a path (ADR-064).
+    socket: OwnedFd,
+}
+
+impl UnixSocketOpts {
+    fn new(socket: impl Into<OwnedFd>) -> Result<Self> {
+        let socket = socket.into();
+        clear_cloexec(socket.as_raw_fd()).context("clearing O_CLOEXEC failed on a socket")?;
+        Ok(UnixSocketOpts { socket })
+    }
 }
 
 #[async_trait]
 impl ToQemuParams for UnixSocketOpts {
     async fn qemu_params(&self) -> Result<Vec<String>> {
         let mut params = Vec::new();
-        params.push(format!("path={}", self.path));
+        params.push(format!("fd={}", self.socket.as_raw_fd()));
         Ok(params)
     }
 }
@@ -1307,11 +1328,11 @@ impl ToQemuParams for DeviceVirtioBlk {
         if self.discard {
             params.push("discard=on".to_owned());
         }
-        let serial = match &self.serial_override {
-            Some(s) => s.clone(),
-            None => format!("image-{}", self.id),
-        };
-        params.push(format!("serial={serial}"));
+        // A disk that is not a volume has no serial, as under libvirt
+        // (Nova Kata ADR-058).
+        if let Some(serial) = self.serial_override.as_ref().filter(|s| !s.is_empty()) {
+            params.push(format!("serial={serial}"));
+        }
         if let Some(devno) = &self.devno {
             params.push(format!("devno={devno}"));
         }
@@ -1499,6 +1520,26 @@ pub struct DeviceVirtioNet {
     iommu_platform: bool,
     bus_type: VirtioBusType,
     devno: Option<String>,
+
+    // Nova Kata (ADR-044): the bridge and slot of a device of the command
+    // line. On a bridge and with an id the device can be removed from the
+    // running guest, as one that was hot-plugged.
+    pci_slot: Option<(String, i64)>,
+}
+
+/// Nova Kata (ADR-044): the bridge and slot of the index-th network device of
+/// the command line, or None for a device that stays where it was: without a
+/// bridge, on the CCW bus, and beyond the slots whose two digits name them.
+pub fn boot_network_slot(config: &HypervisorConfig, index: usize) -> Option<(String, i64)> {
+    const LAST_SLOT: usize = 19;
+    if bus_type() != VirtioBusType::Pci || config.device_info.default_bridges == 0 {
+        return None;
+    }
+    let slot = index + 1;
+    if slot > LAST_SLOT {
+        return None;
+    }
+    Some(("pci-bridge-0".to_owned(), slot as i64))
 }
 
 impl DeviceVirtioNet {
@@ -1517,7 +1558,13 @@ impl DeviceVirtioNet {
             iommu_platform: false,
             bus_type,
             devno,
+            pci_slot: None,
         }
+    }
+
+    fn set_pci_slot(&mut self, pci_slot: Option<(String, i64)>) -> &mut Self {
+        self.pci_slot = pci_slot;
+        self
     }
 
     fn set_disable_modern(&mut self, disable_modern: bool) -> &mut Self {
@@ -1577,6 +1624,12 @@ impl ToQemuParams for DeviceVirtioNet {
         params.push("mq=on".to_owned());
         if self.bus_type == VirtioBusType::Pci {
             params.push(format!("vectors={}", 2 * self.num_queues + 2));
+        }
+        if let Some((bus, slot)) = &self.pci_slot {
+            // The names and the form of the address of a hot-plugged device.
+            params.push(format!("id=frontend-{}", self.netdev_id));
+            params.push(format!("bus={bus}"));
+            params.push(format!("addr={slot:02}"));
         }
 
         Ok(vec!["-device".to_owned(), params.join(",")])
@@ -1680,6 +1733,22 @@ impl ToQemuParams for Rtc {
         params.push(format!("clock={}", self.clock));
         params.push(format!("driftfix={}", self.driftfix));
         Ok(vec!["-rtc".to_owned(), params.join(",")])
+    }
+}
+
+// Nova Kata (ADR-052): a VM that receives a live migration: QEMU waits for
+// migrate-incoming, and the guest does not run until `cont`.
+#[derive(Debug)]
+struct Incoming {}
+
+#[async_trait]
+impl ToQemuParams for Incoming {
+    async fn qemu_params(&self) -> Result<Vec<String>> {
+        Ok(vec![
+            "-incoming".to_owned(),
+            "defer".to_owned(),
+            "-S".to_owned(),
+        ])
     }
 }
 
@@ -2960,6 +3029,11 @@ fn is_running_in_vm() -> Result<bool> {
     Ok(res)
 }
 
+/// Whether a cold-plugged NIC of this host is legacy virtio.
+pub(crate) fn cold_plug_disables_modern() -> bool {
+    should_disable_modern()
+}
+
 fn should_disable_modern() -> bool {
     if !bus_type().supports_disable_modern() {
         return false;
@@ -3015,6 +3089,11 @@ pub struct QemuCmdLine<'a> {
     // IOMMUFD objects already emitted, mapped to whether they were opened
     // from a passed fd.
     iommufd_objects: HashMap<String, bool>,
+    // Nova Kata (ADR-044): how many network devices the line has.
+    network_devices: usize,
+    // Nova Kata (ADR-052): the place each guest MAC had on a migration's
+    // source.
+    network_pins: HashMap<String, (String, i64, bool)>,
 }
 
 impl<'a> QemuCmdLine<'a> {
@@ -3041,6 +3120,8 @@ impl<'a> QemuCmdLine<'a> {
             next_fdset_id: 1,
             requires_memlock: false,
             iommufd_objects: HashMap::new(),
+            network_devices: 0,
+            network_pins: HashMap::new(),
         };
 
         // add_virtiofs_share() installs the file-backed memory backend when
@@ -3138,6 +3219,15 @@ impl<'a> QemuCmdLine<'a> {
     fn add_rtc(&mut self) {
         let rtc = Rtc::new();
         self.devices.push(Box::new(rtc));
+    }
+
+    /// Nova Kata (ADR-052): receive a migration instead of booting.
+    pub fn add_incoming(&mut self) {
+        self.devices.push(Box::new(Incoming {}));
+    }
+
+    pub fn set_network_pins(&mut self, pins: HashMap<String, (String, i64, bool)>) {
+        self.network_pins = pins;
     }
 
     fn add_template(&mut self) {
@@ -3269,14 +3359,22 @@ impl<'a> QemuCmdLine<'a> {
         virtiofsd_socket_path: &str,
         mount_tag: &str,
         queue_size: u64,
-    ) {
-        let chardev_name = "virtiofsd-chardev";
+    ) -> Result<()> {
+        // The sandbox's own device keeps its id; every other tag (Nova
+        // shares, ADR-045, [A-Za-z0-9-]) gets its own chardev.
+        let chardev_name = if mount_tag == "kataShared" {
+            "virtiofsd-chardev".to_owned()
+        } else {
+            format!("virtiofsd-chardev-{mount_tag}")
+        };
+        let chardev_name = chardev_name.as_str();
 
         // virtiofsd socket device
         let mut virtiofsd_socket_chardev = ChardevSocket::new(chardev_name);
-        virtiofsd_socket_chardev.set_socket_opts(ProtocolOptions::Unix(UnixSocketOpts {
-            path: virtiofsd_socket_path.to_owned(),
-        }));
+        let connection = UnixStream::connect(virtiofsd_socket_path)
+            .with_context(|| format!("connect to virtiofsd at {virtiofsd_socket_path}"))?;
+        virtiofsd_socket_chardev
+            .set_socket_opts(ProtocolOptions::Unix(UnixSocketOpts::new(connection)?));
 
         self.devices.push(Box::new(virtiofsd_socket_chardev));
 
@@ -3298,6 +3396,7 @@ impl<'a> QemuCmdLine<'a> {
             false,
             self.config.memory_info.enable_mem_prealloc,
         );
+        Ok(())
     }
 
     pub fn add_vsock(&mut self, vhostfd: tokio::fs::File, guest_cid: u32) -> Result<()> {
@@ -3327,7 +3426,16 @@ impl<'a> QemuCmdLine<'a> {
         self.memory.max_size != 0 && self.memory.num_slots != 0
     }
 
-    pub fn add_nvdimm(&mut self, path: &str, is_readonly: bool) -> Result<()> {
+    /// `writable_backend`: the destination of a live migration maps the
+    /// image writable and private. QEMU migrates the image as RAM and
+    /// crashes loading it into a read-only mapping (ADR-052); the file is
+    /// never written and the guest's device stays as it was.
+    pub fn add_nvdimm(
+        &mut self,
+        path: &str,
+        is_readonly: bool,
+        writable_backend: bool,
+    ) -> Result<()> {
         self.machine.set_nvdimm(true);
         if self.memory.max_size == 0 || self.memory.num_slots == 0 {
             info!(
@@ -3348,7 +3456,9 @@ impl<'a> QemuCmdLine<'a> {
         };
 
         let mut mem_file = MemoryBackendFile::new("TODO", path, filesize);
-        mem_file.set_readonly(is_readonly);
+        // The VMM's user may read the image, never write it (ADR-064).
+        mem_file.set_readonly(is_readonly || writable_backend);
+        mem_file.set_private_copy(writable_backend);
         self.devices.push(Box::new(mem_file));
 
         let nvdimm = DeviceNvdimm::new("TODO", is_readonly);
@@ -3440,20 +3550,31 @@ impl<'a> QemuCmdLine<'a> {
         guest_mac: Address,
         num_queues: u32,
     ) -> Result<()> {
-        let (netdev, virtio_net_device) = get_network_device(
+        let mac = format!("{guest_mac:?}");
+        let (netdev, mut virtio_net_device) = get_network_device(
             self.config,
             host_dev_name,
             guest_mac,
             &mut self.ccw_subchannel,
             num_queues,
         )?;
+        let place = match self.network_pins.get(&mac) {
+            Some((bus, slot, modern)) => {
+                // As the source had it: a hot-plugged NIC is modern virtio.
+                virtio_net_device.set_disable_modern(!modern);
+                Some((bus.clone(), *slot))
+            }
+            None => boot_network_slot(self.config, self.network_devices),
+        };
+        virtio_net_device.set_pci_slot(place);
+        self.network_devices += 1;
 
         self.devices.push(Box::new(netdev));
         self.devices.push(Box::new(virtio_net_device));
         Ok(())
     }
 
-    pub fn add_console(&mut self, console_socket_path: &str) {
+    pub fn add_console(&mut self, console_socket_path: &str) -> Result<()> {
         let devno = get_devno_ccw(&mut self.ccw_subchannel, "serial0");
         let mut serial_dev = DeviceVirtioSerial::new("serial0", bus_type(), devno);
         if self.config.device_info.enable_iommu_platform && bus_type() == VirtioBusType::Ccw {
@@ -3466,9 +3587,12 @@ impl<'a> QemuCmdLine<'a> {
         self.devices.push(Box::new(console_device));
 
         let mut console_socket_chardev = ChardevSocket::new(chardev_name);
-        console_socket_chardev.set_socket_opts(ProtocolOptions::Unix(UnixSocketOpts {
-            path: console_socket_path.to_owned(),
-        }));
+        // What a killed VMM left.
+        let _ = std::fs::remove_file(console_socket_path);
+        let listener = UnixListener::bind(console_socket_path)
+            .with_context(|| format!("listen for the console at {console_socket_path}"))?;
+        console_socket_chardev
+            .set_socket_opts(ProtocolOptions::Unix(UnixSocketOpts::new(listener)?));
         console_socket_chardev.set_server(true);
         console_socket_chardev.set_wait(false);
         self.devices.push(Box::new(console_socket_chardev));
@@ -3476,6 +3600,7 @@ impl<'a> QemuCmdLine<'a> {
         self.kernel
             .params
             .append(&mut KernelParams::from_string("console=hvc0"));
+        Ok(())
     }
 
     pub fn add_virtio_balloon(&mut self) {
@@ -4226,6 +4351,61 @@ mod tests {
 
     #[actix_rt::test]
     #[serial]
+    async fn nova_shares_qemu_two_virtio_fs_devices() {
+        let config = test_qemu_config(Some("virtio-fs"), false);
+        let _ = std::fs::remove_file(QMP_SOCKET_FILE);
+        let mut cmdline = QemuCmdLine::new("nova-shares", &config).unwrap();
+        // The daemons, whose sockets the shim connects to.
+        let directory = tempfile::tempdir().unwrap();
+        let mut daemons = Vec::new();
+        for (name, tag) in [
+            ("virtiofsd.sock", "kataShared"),
+            ("virtiofsd-share-0.sock", "share-a"),
+            ("virtiofsd-share-1.sock", "share-b"),
+        ] {
+            let path = directory.path().join(name);
+            daemons.push(UnixListener::bind(&path).unwrap());
+            cmdline
+                .add_virtiofs_share(path.to_str().unwrap(), tag, 1024)
+                .unwrap();
+        }
+        let absent = directory.path().join("absent.sock");
+        assert!(cmdline
+            .add_virtiofs_share(absent.to_str().unwrap(), "share-c", 1024)
+            .is_err());
+        let params = cmdline.build().await.unwrap();
+        drop(cmdline);
+        let _ = std::fs::remove_file(QMP_SOCKET_FILE);
+
+        let chardevs: Vec<&String> = params
+            .windows(2)
+            .filter(|args| args[0] == "-chardev" && args[1].contains("virtiofsd"))
+            .map(|args| &args[1])
+            .collect();
+        assert_eq!(chardevs.len(), 3, "{params:?}");
+        assert!(chardevs[0].contains("id=virtiofsd-chardev,fd="));
+        assert!(chardevs[1].contains("id=virtiofsd-chardev-share-a,fd="));
+        assert!(chardevs[2].contains("id=virtiofsd-chardev-share-b,fd="));
+        assert!(chardevs.iter().all(|chardev| !chardev.contains("path=")));
+        let devices: Vec<&String> = params
+            .windows(2)
+            .filter(|args| args[0] == "-device" && args[1].starts_with("vhost-user-fs-"))
+            .map(|args| &args[1])
+            .collect();
+        assert_eq!(devices.len(), 3);
+        assert!(devices[0].contains("chardev=virtiofsd-chardev,tag=kataShared"));
+        assert!(devices[1].contains("chardev=virtiofsd-chardev-share-a,tag=share-a"));
+        assert!(devices[2].contains("chardev=virtiofsd-chardev-share-b,tag=share-b"));
+        // One shared guest memory backend, whatever the number of devices.
+        let backends = params
+            .iter()
+            .filter(|arg| arg.contains("id=entire-guest-memory-share"))
+            .count();
+        assert_eq!(backends, 1);
+    }
+
+    #[actix_rt::test]
+    #[serial]
     async fn test_qemu_ram_backend_without_shared_fs_and_without_prealloc() {
         let config = test_qemu_config(Some("none"), false);
         let params = build_test_cmdline("ram-no-prealloc", &config).await;
@@ -4785,5 +4965,68 @@ mod tests {
             "kernel_irqchip=on must be present on this arch, got: {}",
             machine_value
         );
+    }
+}
+
+#[cfg(test)]
+mod nova_live_network_tests {
+    use super::*;
+
+    fn config(bridges: u32) -> HypervisorConfig {
+        let mut config = HypervisorConfig::default();
+        config.device_info.default_bridges = bridges;
+        config
+    }
+
+    #[test]
+    fn network_devices_of_the_command_line_take_the_first_slots_of_the_bridge() {
+        if bus_type() != VirtioBusType::Pci {
+            return;
+        }
+        let config = config(1);
+        assert_eq!(
+            boot_network_slot(&config, 0),
+            Some(("pci-bridge-0".to_owned(), 1))
+        );
+        assert_eq!(
+            boot_network_slot(&config, 18),
+            Some(("pci-bridge-0".to_owned(), 19))
+        );
+        // Beyond the slots two decimal digits name as they are.
+        assert_eq!(boot_network_slot(&config, 19), None);
+        assert_eq!(boot_network_slot(&self::config(0), 0), None);
+    }
+
+    #[actix_rt::test]
+    async fn a_device_on_the_bridge_has_the_names_of_a_hot_plugged_one() {
+        let mac = Address([0xfa, 0x16, 0x3e, 0x11, 0x22, 0x33]);
+        let mut device = DeviceVirtioNet::new("network-tap0_kata", mac, VirtioBusType::Pci, None);
+        let plain = device.qemu_params().await.unwrap();
+        assert!(!plain[1].contains("id=") && !plain[1].contains("bus="));
+        device.set_pci_slot(Some(("pci-bridge-0".to_owned(), 3)));
+        let params = device.qemu_params().await.unwrap();
+        assert_eq!(params[0], "-device");
+        assert!(
+            params[1].starts_with("virtio-net-pci,netdev=network-tap0_kata,mac=fa:16:3e:11:22:33")
+        );
+        assert!(params[1].ends_with(",id=frontend-network-tap0_kata,bus=pci-bridge-0,addr=03"));
+    }
+}
+
+#[cfg(test)]
+mod nova_disk_serial_tests {
+    use super::*;
+
+    #[actix_rt::test]
+    async fn nova_disk_serial_only_a_volume_has_one() {
+        let mut disk = DeviceVirtioBlk::new("blk0", VirtioBusType::Pci, None);
+        let params = disk.qemu_params().await.unwrap().join(",");
+        assert!(!params.contains("serial="), "{}", params);
+        disk.set_serial_override(String::new());
+        let params = disk.qemu_params().await.unwrap().join(",");
+        assert!(!params.contains("serial="), "{}", params);
+        disk.set_serial_override("5b0c1d2e-3f40-4a5b-8".to_owned());
+        let params = disk.qemu_params().await.unwrap().join(",");
+        assert!(params.contains("serial=5b0c1d2e-3f40-4a5b-8"), "{}", params);
     }
 }

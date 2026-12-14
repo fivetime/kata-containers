@@ -10,7 +10,7 @@ use agent::Storage;
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use kata_types::mount::Mount;
-mod block_rootfs;
+pub(crate) mod block_rootfs;
 mod erofs_rootfs;
 pub mod virtual_volume;
 
@@ -132,9 +132,17 @@ impl RootFsResource {
                     // handle block rootfs
                     info!(sl!(), "block device: {}", dev_id);
                     let block_rootfs: Arc<dyn Rootfs> = Arc::new(
-                        block_rootfs::BlockRootfs::new(device_manager, sid, cid, dev_id, &layer)
-                            .await
-                            .context("new block rootfs")?,
+                        block_rootfs::BlockRootfs::new(
+                            device_manager,
+                            sid,
+                            cid,
+                            dev_id,
+                            &layer,
+                            block_rootfs::root_volume_serial(annotations),
+                            block_rootfs::root_io_limits(annotations)?,
+                        )
+                        .await
+                        .context("new block rootfs")?,
                     );
                     Ok(block_rootfs)
                 } else if let Some(share_fs) = share_fs {

@@ -31,6 +31,8 @@ impl FcInner {
             DeviceType::BlockModern(block_mod) => {
                 let (path, slot, virt_path, index, is_readonly) = {
                     let mut block = block_mod.lock().await;
+                    // Firecracker is given no limits of a device (ADR-051).
+                    crate::refuse_volume_qos(block.config.io_limits.as_ref(), "firecracker")?;
                     let index = block.config.index;
                     let is_readonly = block.config.is_readonly;
                     let slot = self.drive_slot_for_block_device(index, is_readonly)?;

@@ -11,6 +11,8 @@ logging::logger_with_subsystem!(sl, "hypervisor");
 
 pub mod device;
 pub mod hypervisor_persist;
+pub mod migration;
+pub mod migration_tls;
 pub use device::driver::*;
 pub use device::pci_path::PciPath;
 use device::DeviceType;
@@ -36,6 +38,7 @@ pub mod remote;
 pub mod selinux;
 pub use kernel_param::Param;
 pub mod utils;
+pub mod vmm_jail;
 use std::{collections::HashMap, path::PathBuf};
 
 #[cfg(all(
@@ -102,9 +105,12 @@ pub const HYPERVISOR_REMOTE: &str = "remote";
 pub const DEFAULT_HYBRID_VSOCK_NAME: &str = "kata.hvsock";
 pub const JAILER_ROOT: &str = "root";
 
-/// default hotplug timeout
+/// default hotplug timeout: how long Dragonball waits for the guest to
+/// confirm a hotplug. The wait ends at the confirmation; 250 ms failed the
+/// insert of a sandbox's root while its guest was still booting under load
+/// (openstack-nova-kata, 2026-10-25, two of twenty-one cluster members).
 #[allow(dead_code)]
-const DEFAULT_HOTPLUG_TIMEOUT: u64 = 250;
+const DEFAULT_HOTPLUG_TIMEOUT: u64 = 10_000;
 
 // Used only by the dragonball, cloud-hypervisor and firecracker drivers, all
 // of which are gated to `target_arch = "x86_64"|"aarch64"`. Without the gate
@@ -156,6 +162,73 @@ pub trait Hypervisor: std::fmt::Debug + Send + Sync {
     async fn add_device(&self, device: DeviceType) -> Result<DeviceType>;
     async fn remove_device(&self, device: DeviceType) -> Result<()>;
     async fn update_device(&self, device: DeviceType) -> Result<()>;
+    /// Nova Kata (ADR-044): whether remove_network_device takes a virtio-net
+    /// device from the running guest. remove_device never does: it is the
+    /// teardown of a sandbox that stops.
+    fn supports_network_removal(&self) -> bool {
+        false
+    }
+    /// Take the virtio-net device from the running guest and release its
+    /// host interface. It returns once the VMM holds the interface no more.
+    async fn remove_network_device(&self, _device: NetworkDevice) -> Result<()> {
+        Err(anyhow::anyhow!(
+            "network_update_unsupported: this hypervisor removes no network device"
+        ))
+    }
+    /// Nova Kata (ADR-052): whether this VMM live-migrates its VM.
+    fn supports_live_migration(&self) -> bool {
+        false
+    }
+    /// Begin sending the running VM to `uri`; it returns once the transfer
+    /// began. migration_progress says how it stands.
+    async fn migration_send(&self, _uri: &str, _params: &migration::MigrationParams) -> Result<()> {
+        Err(anyhow::anyhow!(
+            "migration_unsupported: this hypervisor does not live-migrate"
+        ))
+    }
+    async fn migration_progress(&self) -> Result<migration::MigrationProgress> {
+        Err(anyhow::anyhow!(
+            "migration_unsupported: this hypervisor does not live-migrate"
+        ))
+    }
+    async fn migration_cancel(&self) -> Result<()> {
+        Err(anyhow::anyhow!(
+            "migration_unsupported: this hypervisor does not live-migrate"
+        ))
+    }
+    /// Begin receiving into the VM that prepare_vm started to receive,
+    /// once its devices are in place.
+    async fn migration_receive(&self) -> Result<()> {
+        Err(anyhow::anyhow!(
+            "migration_unsupported: this hypervisor does not live-migrate"
+        ))
+    }
+
+    /// Nova Kata (ADR-064): the disks (path, read-only) of a VM that arrives
+    /// with its devices, which the VMM opens by the paths of this host. They
+    /// are those of this host's own container, not those the source sends.
+    async fn migration_admit_disks(&self, _disks: Vec<(String, bool)>) -> Result<()> {
+        Ok(())
+    }
+    /// The network devices of the running VM, by their guest MAC.
+    async fn migration_networks(&self) -> Result<Vec<migration::NetworkPin>> {
+        Err(anyhow::anyhow!(
+            "migration_unsupported: this hypervisor does not live-migrate"
+        ))
+    }
+    /// The PCI place of each block device on a bridge, by its index
+    /// (ADR-058); a VMM that carries its own device configuration has none.
+    async fn migration_block_places(&self) -> Result<HashMap<u64, (String, i64)>> {
+        Ok(HashMap::new())
+    }
+    fn supports_block_growth(&self) -> bool {
+        false
+    }
+    async fn grow_block_device(&self, _device: DeviceType, _requested: u64) -> Result<()> {
+        Err(anyhow::anyhow!(
+            "block growth unsupported by this hypervisor"
+        ))
+    }
 
     // utils
     async fn get_agent_socket(&self) -> Result<String>;

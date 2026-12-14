@@ -3,12 +3,13 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-use super::cmdline_generator::{get_network_device, QemuCmdLine};
+use super::cmdline_generator::{boot_network_slot, get_network_device, QemuCmdLine};
 use super::qmp::Qmp;
 use crate::device::pci_path::PciPath;
 use crate::device::topology::PCIePort;
 use crate::qemu::cmdline_generator::{VfioDeviceConfig, VfioDeviceFdConfig};
 use crate::qemu::qmp::get_qmp_socket_path;
+use crate::vmm_jail::{VmmJail, VmmUser};
 use crate::{
     device::driver::ProtectionDeviceConfig, hypervisor_persist::HypervisorState, selinux,
     HypervisorConfig, MemoryConfig, VcpuThreadIds, VsockDevice, HYPERVISOR_QEMU, KATA_BLK_DEV_TYPE,
@@ -34,6 +35,7 @@ use kata_types::{
 use persist::sandbox_persist::Persist;
 use qapi_qmp::MigrationStatus;
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::convert::{TryFrom, TryInto};
 use std::fs;
 use std::io;
@@ -96,6 +98,155 @@ pub struct QemuInner {
     netns: Option<String>,
 
     exit_notify: Option<mpsc::Sender<()>>,
+
+    // Nova Kata (ADR-052): the VM receives a live migration.
+    incoming: Option<crate::migration::MigrateIn>,
+    // The block copy of a migration this VM sends (None without one).
+    copy: Option<BlockCopy>,
+    // The devices this VM exports for the source's copy, the socket they
+    // are served on, and whether the source said their last blocks are
+    // written: the VM is resumed only then.
+    exports: Vec<u64>,
+    nbd_socket: Option<String>,
+
+    /// The host user of the VMM (ADR-064), held as long as the shim may
+    /// have one running.
+    vmm_user: Option<VmmUser>,
+    disk_synced: bool,
+}
+
+/// Nova Kata (ADR-052): the block copy that precedes the VM a source
+/// sends: the devices mirrored into the destination's, and where the
+/// transfer stands. query-migrate alone no longer says: the copy's phases
+/// are driven from migration_progress, which the sandbox polls.
+#[derive(Debug)]
+struct BlockCopy {
+    indexes: Vec<u64>,
+    uri: String,
+    params: crate::migration::MigrationParams,
+    phase: CopyPhase,
+    cancel_requested: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CopyPhase {
+    /// The mirrors run until they converge.
+    Copying,
+    /// The mirrors follow the guest's writes; the VM is sent.
+    Ram,
+    /// The VM is sent and the guest stopped here for good; the mirrors'
+    /// last blocks are written, then the destination is told.
+    Syncing,
+    /// The transfer failed or was cancelled; the mirrors are stopped and
+    /// dismissed, then the end (its status and error) is reported.
+    Aborting(String, String),
+    Ended(crate::migration::MigrationProgress),
+}
+
+/// How the word that the copied blocks are written reached the
+/// destination, or not.
+enum Told {
+    /// The destination acknowledged: it holds the whole VM.
+    Acknowledged,
+    /// The destination could not be reached at all: it has no word, and
+    /// never resumes without one.
+    NotReached(String),
+    /// The word may have reached it: neither side may resume.
+    Unknown(String),
+}
+
+const COPY_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const SYNCED_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// A connection QEMU is given: the TCP one, or with TLS the VMM's end of
+/// the shim's (migration_tls: QEMU here has no TLS of its own).
+enum Connection {
+    Plain(std::net::TcpStream),
+    Carried(std::os::unix::net::UnixStream),
+}
+
+impl std::os::fd::AsRawFd for Connection {
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        match self {
+            Connection::Plain(stream) => stream.as_raw_fd(),
+            Connection::Carried(stream) => stream.as_raw_fd(),
+        }
+    }
+}
+
+/// Connect a migration connection for QEMU, TLS or not.
+fn connect_for_qemu(address: &std::net::SocketAddr, kind: &str, tls: bool) -> Result<Connection> {
+    if tls {
+        return crate::migration_tls::connect_carried(
+            *address,
+            crate::migration::preface(kind),
+            COPY_CONNECT_TIMEOUT,
+        )
+        .map(Connection::Carried);
+    }
+    connect_with_preface(address, kind).map(Connection::Plain)
+}
+
+/// Connect a migration connection in the host's network namespace and say
+/// what it carries.
+fn connect_with_preface(address: &std::net::SocketAddr, kind: &str) -> Result<std::net::TcpStream> {
+    use std::io::Write;
+    let mut stream = std::net::TcpStream::connect_timeout(address, COPY_CONNECT_TIMEOUT)
+        .with_context(|| format!("migration_failed: connect to {address}"))?;
+    stream
+        .set_nodelay(true)
+        .context("migration_failed: the connection")?;
+    stream
+        .write_all(&crate::migration::preface(kind))
+        .with_context(|| format!("migration_failed: the preface to {address}"))?;
+    Ok(stream)
+}
+
+/// Tell the destination that the copied blocks are all written, and read
+/// its acknowledgement. With TLS the word is said only once the
+/// destination's certificate was verified, and the destination takes it
+/// only of a source of the CA (migration_tls): nothing else on the
+/// migration network can resume a VM before its blocks are written.
+fn tell_synced(address: &std::net::SocketAddr, tls: bool) -> Told {
+    use std::io::{Read, Write};
+    let mut stream = match std::net::TcpStream::connect_timeout(address, COPY_CONNECT_TIMEOUT) {
+        Ok(stream) => stream,
+        Err(error) => return Told::NotReached(format!("connect to {address}: {error}")),
+    };
+    let _ = stream.set_nodelay(true);
+    if let Err(error) =
+        stream.write_all(&crate::migration::preface(crate::migration::PREFACE_SYNCED))
+    {
+        return Told::Unknown(format!("the word to {address}: {error}"));
+    }
+    let _ = stream.set_read_timeout(Some(SYNCED_ACK_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(SYNCED_ACK_TIMEOUT));
+    let mut answer = [0u8; 3];
+    let read = if tls {
+        // A handshake that fails says nothing to the destination: it never
+        // resumes without the word.
+        match crate::migration_tls::connect_blocking(
+            stream,
+            address.ip(),
+            std::path::Path::new(crate::migration_tls::TLS_DIR),
+        ) {
+            Ok(mut secure) => secure.read_exact(&mut answer),
+            Err(error) => return Told::NotReached(format!("the TLS of {address}: {error:#}")),
+        }
+    } else {
+        stream.read_exact(&mut answer)
+    };
+    match read {
+        Ok(()) if answer == crate::migration::PREFACE_ACK => Told::Acknowledged,
+        Ok(()) => Told::Unknown(format!("the answer of {address}: {answer:?}")),
+        Err(error) => Told::Unknown(format!("the answer of {address}: {error}")),
+    }
+}
+
+fn copy_bytes(jobs: &[super::qmp::MirrorJob]) -> (u64, u64) {
+    jobs.iter().fold((0, 0), |(done, total), job| {
+        (done + job.offset, total + job.len)
+    })
 }
 
 impl QemuInner {
@@ -111,7 +262,453 @@ impl QemuInner {
             netns: None,
 
             exit_notify: Some(exit_notify),
+            incoming: None,
+            copy: None,
+            exports: Vec::new(),
+            nbd_socket: None,
+            vmm_user: None,
+            disk_synced: false,
         }
+    }
+
+    /// Nova Kata (ADR-052): the sandbox's annotations ask this VM to
+    /// receive a migration; set before start_vm.
+    pub(crate) fn set_incoming(&mut self, incoming: Option<crate::migration::MigrateIn>) {
+        self.incoming = incoming;
+    }
+
+    fn network_pins(&self) -> HashMap<String, (String, i64, bool)> {
+        self.incoming
+            .as_ref()
+            .map(|incoming| {
+                incoming
+                    .networks
+                    .iter()
+                    .map(|pin| (pin.mac.clone(), (pin.bus.clone(), pin.slot, pin.modern)))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn migration_send(
+        &mut self,
+        uri: &str,
+        params: &crate::migration::MigrationParams,
+    ) -> Result<()> {
+        let address = crate::migration::tcp_address(uri)?;
+        if self.copy.is_some() {
+            return Err(anyhow!("migration_invalid: a migration is under way"));
+        }
+        let qmp = self
+            .qmp
+            .as_mut()
+            .context("migration_unsupported: QMP is not connected")?;
+        // TLS of libvirt's certificates, ended by the shim; the
+        // destination's certificate must name the address connected to.
+        if params.tls {
+            crate::migration_tls::check(std::path::Path::new(crate::migration_tls::TLS_DIR))?;
+        }
+        // The shim runs in the host's network namespace, QEMU in the
+        // sandbox's: the shim connects, QEMU gets the connection.
+        if params.copy.is_empty() {
+            let stream = connect_for_qemu(&address, crate::migration::PREFACE_RAM, params.tls)?;
+            return qmp.migration_send(&stream, params);
+        }
+        // A block copy first: each device is mirrored into the
+        // destination's export over a connection of its own; the VM
+        // follows once the mirrors converged (copy_progress).
+        let mut indexes = params.copy.clone();
+        indexes.sort_unstable();
+        indexes.dedup();
+        let mut started = Vec::new();
+        for &index in &indexes {
+            let result = connect_for_qemu(&address, crate::migration::PREFACE_NBD, params.tls)
+                .and_then(|stream| qmp.mirror_start(index, &stream, params.max_bandwidth));
+            if let Err(error) = result {
+                for &done in &started {
+                    let _ = qmp.mirror_cancel(done, true);
+                }
+                Self::settle_mirrors(qmp, &started);
+                return Err(error);
+            }
+            started.push(index);
+        }
+        self.copy = Some(BlockCopy {
+            indexes,
+            uri: uri.to_string(),
+            params: params.clone(),
+            phase: CopyPhase::Copying,
+            cancel_requested: false,
+        });
+        Ok(())
+    }
+
+    /// Wait for cancelled mirrors to conclude and dismiss them, so that a
+    /// later send finds no job of theirs.
+    fn settle_mirrors(qmp: &mut Qmp, indexes: &[u64]) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let pending = match qmp.mirror_jobs() {
+                Ok(jobs) => jobs
+                    .iter()
+                    .any(|job| indexes.contains(&job.index) && !job.concluded),
+                Err(_) => false,
+            };
+            if !pending || std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        for &index in indexes {
+            qmp.mirror_dismiss(index);
+        }
+    }
+
+    pub(crate) fn migration_progress(&mut self) -> Result<crate::migration::MigrationProgress> {
+        if self.copy.is_some() {
+            return self.copy_progress();
+        }
+        let qmp = self
+            .qmp
+            .as_mut()
+            .context("migration_unsupported: QMP is not connected")?;
+        let mut progress = qmp.migration_progress()?;
+        // A destination whose devices the source copies has the whole VM
+        // only once the source said their last blocks are written.
+        if !self.exports.is_empty() && progress.status == "completed" && !self.disk_synced {
+            progress.status = "active".to_string();
+            progress.phase = "syncing".to_string();
+        }
+        Ok(progress)
+    }
+
+    /// The block copy's phases, driven by each poll; the end is kept.
+    fn copy_progress(&mut self) -> Result<crate::migration::MigrationProgress> {
+        use crate::migration::MigrationProgress;
+        let qmp = self
+            .qmp
+            .as_mut()
+            .context("migration_unsupported: QMP is not connected")?;
+        let copy = self.copy.as_mut().expect("a copy is under way");
+        let active = |phase: &str, jobs: &[super::qmp::MirrorJob]| {
+            let (disk_transferred, disk_total) = copy_bytes(jobs);
+            MigrationProgress {
+                status: "active".to_string(),
+                disk_transferred,
+                disk_total,
+                phase: phase.to_string(),
+                ..Default::default()
+            }
+        };
+        loop {
+            match copy.phase.clone() {
+                CopyPhase::Ended(progress) => return Ok(progress),
+                CopyPhase::Copying => {
+                    let jobs = qmp.mirror_jobs()?;
+                    if copy.cancel_requested {
+                        for &index in &copy.indexes {
+                            let _ = qmp.mirror_cancel(index, true);
+                        }
+                        copy.phase = CopyPhase::Aborting("cancelled".to_string(), String::new());
+                        continue;
+                    }
+                    if let Some(failed) = jobs.iter().find(|job| {
+                        copy.indexes.contains(&job.index)
+                            && (job.concluded || !job.error.is_empty())
+                    }) {
+                        let error = format!(
+                            "the copy of {} failed: {}",
+                            super::qmp::block_node_name(failed.index),
+                            failed.error
+                        );
+                        for &index in &copy.indexes {
+                            let _ = qmp.mirror_cancel(index, true);
+                        }
+                        copy.phase = CopyPhase::Aborting("failed".to_string(), error);
+                        continue;
+                    }
+                    let converged = copy
+                        .indexes
+                        .iter()
+                        .all(|index| jobs.iter().any(|job| job.index == *index && job.ready));
+                    if !converged {
+                        return Ok(active("copying", &jobs));
+                    }
+                    // The mirrors follow the guest's writes: the VM goes.
+                    let (done, total) = copy_bytes(&jobs);
+                    info!(
+                        sl!(),
+                        "the copy converged at {}/{} bytes; the VM follows", done, total
+                    );
+                    let address = crate::migration::tcp_address(&copy.uri)?;
+                    let sent =
+                        connect_for_qemu(&address, crate::migration::PREFACE_RAM, copy.params.tls)
+                            .and_then(|stream| qmp.migration_send(&stream, &copy.params));
+                    match sent {
+                        Ok(()) => copy.phase = CopyPhase::Ram,
+                        Err(error) => {
+                            for &index in &copy.indexes {
+                                let _ = qmp.mirror_cancel(index, true);
+                            }
+                            copy.phase = CopyPhase::Aborting(
+                                "failed".to_string(),
+                                format!("send the VM: {error:#}"),
+                            );
+                        }
+                    }
+                }
+                CopyPhase::Ram => {
+                    let mut progress = qmp.migration_progress()?;
+                    let jobs = qmp.mirror_jobs()?;
+                    let (disk_transferred, disk_total) = copy_bytes(&jobs);
+                    progress.disk_transferred = disk_transferred;
+                    progress.disk_total = disk_total;
+                    progress.phase = "ram".to_string();
+                    match progress.status.as_str() {
+                        "completed" => {
+                            info!(
+                                sl!(),
+                                "the VM's transfer completed; the copy ends from {}/{} bytes",
+                                disk_transferred,
+                                disk_total
+                            );
+                            // The guest is stopped here for good (return
+                            // path: the destination loaded the state). The
+                            // mirrors write their last blocks and end;
+                            // nothing pivots.
+                            for &index in &copy.indexes {
+                                if let Err(error) = qmp.mirror_cancel(index, false) {
+                                    warn!(sl!(), "end the copy of {}: {:?}", index, error);
+                                }
+                            }
+                            copy.phase = CopyPhase::Syncing;
+                        }
+                        "failed" | "cancelled" => {
+                            // QEMU resumed the VM here; the mirrors stop.
+                            for &index in &copy.indexes {
+                                let _ = qmp.mirror_cancel(index, true);
+                            }
+                            copy.phase = CopyPhase::Aborting(
+                                progress.status.clone(),
+                                progress.error.clone(),
+                            );
+                        }
+                        _ => return Ok(progress),
+                    }
+                }
+                CopyPhase::Syncing => {
+                    let jobs = qmp.mirror_jobs()?;
+                    let pending = copy
+                        .indexes
+                        .iter()
+                        .any(|index| jobs.iter().any(|job| job.index == *index && !job.concluded));
+                    if pending {
+                        return Ok(active("syncing", &jobs));
+                    }
+                    let (disk_transferred, disk_total) = copy_bytes(&jobs);
+                    info!(
+                        sl!(),
+                        "the copy ended at {}/{} bytes", disk_transferred, disk_total
+                    );
+                    let failed = jobs
+                        .iter()
+                        .find(|job| copy.indexes.contains(&job.index) && !job.error.is_empty())
+                        .cloned();
+                    for &index in &copy.indexes {
+                        qmp.mirror_dismiss(index);
+                    }
+                    let ram = qmp.migration_progress().unwrap_or_default();
+                    let mut ended = MigrationProgress {
+                        status: "failed".to_string(),
+                        transferred: ram.transferred,
+                        remaining: ram.remaining,
+                        total_ms: ram.total_ms,
+                        downtime_ms: ram.downtime_ms,
+                        disk_transferred,
+                        disk_total,
+                        phase: "syncing".to_string(),
+                        ..Default::default()
+                    };
+                    if let Some(job) = failed {
+                        // The destination's device misses the last blocks,
+                        // and it never resumes without the word: this VM
+                        // holds the whole root and runs on (one writer).
+                        ended.error = format!(
+                            "the last blocks of {} were not written to the destination: {}; the VM runs on here",
+                            super::qmp::block_node_name(job.index),
+                            job.error
+                        );
+                        if let Err(error) = qmp.qmp_cont() {
+                            error!(sl!(), "resume the VM whose copy failed: {:?}", error);
+                        }
+                    } else {
+                        let address = crate::migration::tcp_address(&copy.uri)?;
+                        match tell_synced(&address, copy.params.tls) {
+                            Told::Acknowledged => ended.status = "completed".to_string(),
+                            Told::NotReached(error) => {
+                                ended.error = format!(
+                                    "the destination was not told that the copy is written: {error}; the VM runs on here"
+                                );
+                                if let Err(error) = qmp.qmp_cont() {
+                                    error!(
+                                        sl!(),
+                                        "resume the VM the destination lost: {:?}", error
+                                    );
+                                }
+                            }
+                            Told::Unknown(error) => {
+                                // The word may have arrived: the destination
+                                // may run the VM. Neither is resumed here;
+                                // the operator decides.
+                                ended.undecided = true;
+                                ended.error = format!(
+                                    "the destination's word on the copy was not read: {error}; neither VM is resumed"
+                                );
+                            }
+                        }
+                    }
+                    copy.phase = CopyPhase::Ended(ended);
+                }
+                CopyPhase::Aborting(status, error) => {
+                    let jobs = qmp.mirror_jobs()?;
+                    let pending = copy
+                        .indexes
+                        .iter()
+                        .any(|index| jobs.iter().any(|job| job.index == *index && !job.concluded));
+                    if pending {
+                        return Ok(active("copying", &jobs));
+                    }
+                    let (disk_transferred, disk_total) = copy_bytes(&jobs);
+                    for &index in &copy.indexes {
+                        qmp.mirror_dismiss(index);
+                    }
+                    copy.phase = CopyPhase::Ended(MigrationProgress {
+                        status,
+                        error,
+                        disk_transferred,
+                        disk_total,
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+    }
+
+    pub(crate) fn migration_cancel(&mut self) -> Result<()> {
+        if let Some(copy) = self.copy.as_mut() {
+            match copy.phase {
+                CopyPhase::Copying => {
+                    // The next poll stops the mirrors; the VM never left.
+                    copy.cancel_requested = true;
+                    return Ok(());
+                }
+                CopyPhase::Ram => {}
+                // Too late: the guest is stopped here and the destination
+                // has the state; the copy's end decides.
+                _ => return Ok(()),
+            }
+        }
+        self.qmp
+            .as_mut()
+            .context("migration_unsupported: QMP is not connected")?
+            .migration_cancel()
+    }
+
+    /// The destination: whether the migration is TLS, its certificates
+    /// checked before anything is accepted.
+    pub(crate) fn migration_incoming_tls(&self) -> Result<bool> {
+        let tls = self
+            .incoming
+            .as_ref()
+            .context("migration_invalid: this VM does not receive a migration")?
+            .tls;
+        if tls {
+            crate::migration_tls::check(std::path::Path::new(crate::migration_tls::TLS_DIR))?;
+        }
+        Ok(tls)
+    }
+
+    /// The destination: export the devices the source copies, on a unix
+    /// socket of the sandbox the shim bridges to. None without a copy.
+    pub(crate) fn migration_exports_start(&mut self) -> Result<Option<String>> {
+        let incoming = self
+            .incoming
+            .as_ref()
+            .context("migration_invalid: this VM does not receive a migration")?;
+        let indexes = incoming.copied_indexes();
+        if indexes.is_empty() || !self.exports.is_empty() {
+            return Ok(self.nbd_socket.clone());
+        }
+        let socket = format!("{}/nbd.sock", crate::utils::get_sandbox_path(&self.id));
+        let _ = std::fs::remove_file(&socket);
+        let listener = std::os::unix::net::UnixListener::bind(&socket)
+            .with_context(|| format!("migration_failed: listen at {socket}"))?;
+        self.qmp
+            .as_mut()
+            .context("migration_unsupported: QMP is not connected")?
+            .nbd_exports_start(&listener, &indexes)?;
+        self.exports = indexes;
+        self.nbd_socket = Some(socket.clone());
+        Ok(Some(socket))
+    }
+
+    /// The source said the copied blocks are all written.
+    pub(crate) fn mark_disk_synced(&mut self) {
+        self.disk_synced = true;
+    }
+
+    /// The exports end before the VM runs here.
+    pub(crate) fn migration_exports_stop(&mut self) -> Result<()> {
+        if self.exports.is_empty() {
+            return Ok(());
+        }
+        let indexes = std::mem::take(&mut self.exports);
+        let result = self
+            .qmp
+            .as_mut()
+            .context("migration_unsupported: QMP is not connected")?
+            .nbd_exports_stop(&indexes);
+        if let Some(socket) = self.nbd_socket.take() {
+            let _ = std::fs::remove_file(socket);
+        }
+        result
+    }
+
+    /// The listener of the migration this VM receives, bound in the host's
+    /// network namespace, where the shim runs; QEMU runs in the sandbox's.
+    pub(crate) fn migration_listen(&self) -> Result<std::net::TcpListener> {
+        let uri = &self
+            .incoming
+            .as_ref()
+            .context("migration_invalid: this VM does not receive a migration")?
+            .uri;
+        let address = crate::migration::tcp_address(uri)?;
+        std::net::TcpListener::bind(address)
+            .with_context(|| format!("migration_failed: listen on {address}"))
+    }
+
+    /// The source connected: QEMU receives the VM over the connection.
+    pub(crate) fn migration_accepted(&mut self, stream: &impl std::os::fd::AsRawFd) -> Result<()> {
+        self.qmp
+            .as_mut()
+            .context("migration_unsupported: QMP is not connected")?
+            .migration_incoming_stream(stream)
+    }
+
+    pub(crate) fn migration_block_places(&self) -> Result<HashMap<u64, (String, i64)>> {
+        Ok(self
+            .qmp
+            .as_ref()
+            .context("migration_unsupported: QMP is not connected")?
+            .migration_block_places())
+    }
+
+    pub(crate) fn migration_networks(&self) -> Result<Vec<crate::migration::NetworkPin>> {
+        Ok(self
+            .qmp
+            .as_ref()
+            .context("migration_unsupported: QMP is not connected")?
+            .migration_networks())
     }
 
     pub(crate) async fn prepare_vm(
@@ -145,10 +742,26 @@ impl QemuInner {
 
         check_bpf_enabled(self.config.security_info.seccomp_sandbox.as_deref());
 
+        // Nova Kata (ADR-064): QEMU has a user, a root directory and limits of
+        // its own. Upstream's rootless mode runs the shim itself as a user.
+        let jail = if is_rootless() {
+            None
+        } else {
+            let (user, jail) = self.prepare_jail()?;
+            self.vmm_user = Some(user);
+            Some(std::sync::Arc::new(jail))
+        };
+        let child_jail = jail.clone();
+
         // CAUTION: since 'cmdline' contains file descriptors that have to stay
         // open until spawn() is called to launch qemu later in this function,
         // 'cmdline' has to live at least until spawn() is called
         let mut cmdline = QemuCmdLine::new(&self.id, &self.config)?;
+        let incoming = self.incoming.is_some();
+        if incoming {
+            cmdline.add_incoming();
+            cmdline.set_network_pins(self.network_pins());
+        }
 
         for device in &mut self.devices {
             match device {
@@ -164,7 +777,7 @@ impl QemuInner {
                             &sock_path.to_string_lossy(),
                             &share_fs_dev.config.mount_tag,
                             share_fs_dev.config.queue_size,
-                        );
+                        )?;
                     }
                 }
                 DeviceType::Vsock(vsock_dev) => {
@@ -173,6 +786,13 @@ impl QemuInner {
                 }
                 DeviceType::BlockModern(ref block_device) => {
                     info!(sl!(), "Starting QMP hotplug for BlockModern device");
+                    // Limits of a device (ADR-051) are given through QMP to a
+                    // device of the running VM only.
+                    if block_device.lock().await.config.io_limits.is_some() {
+                        return Err(anyhow!(
+                            "volume_qos_unsupported: qemu keeps limits only of a device added to a running VM"
+                        ));
+                    }
 
                     // First, snapshot parameters within the lock.
                     // Do not hold the lock across the 'await' point of the hotplug operation to avoid blocking.
@@ -208,7 +828,9 @@ impl QemuInner {
                         continue;
                     }
                     match driver_option.as_str() {
-                        KATA_NVDIMM_DEV_TYPE => cmdline.add_nvdimm(&path_on_host, is_readonly)?,
+                        KATA_NVDIMM_DEV_TYPE => {
+                            cmdline.add_nvdimm(&path_on_host, is_readonly, incoming)?
+                        }
                         KATA_CCW_DEV_TYPE | KATA_BLK_DEV_TYPE | KATA_SCSI_DEV_TYPE => {
                             let serial = if serial_override.is_empty() {
                                 None
@@ -428,7 +1050,7 @@ impl QemuInner {
 
         // Add a console to the devices of the cmdline
         let console_socket_path = Path::new(&jailer_root).join("console.sock");
-        cmdline.add_console(console_socket_path.to_str().unwrap());
+        cmdline.add_console(console_socket_path.to_str().unwrap())?;
 
         let qemu_args = cmdline.build().await?;
         info!(sl!(), "qemu args: {}", qemu_args.join(" "));
@@ -462,7 +1084,7 @@ impl QemuInner {
         // Move the QEMU child into its network namespace and set credentials.
         unsafe {
             let _pre_exec = command.pre_exec(move || {
-                let _ = enter_netns(&netns);
+                enter_netns(&netns).map_err(|err| io::Error::other(format!("{err:#}")))?;
                 if let Some(user) = &user {
                     if let Some(limit) = memlock_limit {
                         set_memlock_rlimit(limit)
@@ -471,15 +1093,27 @@ impl QemuInner {
                     set_process_credentials(user)
                         .map_err(|err| io::Error::other(format!("{err:#}")))?;
                 }
+                if let Some(jail) = &child_jail {
+                    jail.enter()?;
+                }
 
                 Ok(())
             });
         }
 
-        let mut qemu_process = command
-            .stderr(Stdio::piped())
-            .spawn()
-            .context("spawn QEMU")?;
+        if let Some(user) = &self.vmm_user {
+            user.inherit()?;
+        }
+        let spawned = command.stderr(Stdio::piped()).spawn();
+        if let Some(user) = &self.vmm_user {
+            user.inherited()?;
+        }
+        drop(command);
+        let mut qemu_process = match (spawned, jail.and_then(std::sync::Arc::into_inner)) {
+            (Ok(process), _) => process,
+            (Err(error), Some(jail)) => return Err(error).context(jail.failure()),
+            (Err(error), None) => return Err(error).context("spawn QEMU"),
+        };
         self.qemu_pidfd = qemu_process
             .id()
             .and_then(|pid| match open_qemu_pidfd(pid) {
@@ -553,6 +1187,48 @@ impl QemuInner {
                 if bridge_count > 0 {
                     qmp.init_pci_bridges(bridge_count);
                 }
+                // Nova Kata (ADR-044): the network devices of the command
+                // line hold slots of the bridge; a hot-plug must find them
+                // taken.
+                let pins = self.network_pins();
+                let mut index = 0;
+                for device in &self.devices {
+                    if let DeviceType::Network(network) = device {
+                        let mac = network
+                            .config
+                            .guest_mac
+                            .as_ref()
+                            .map(|mac| format!("{mac:?}"))
+                            .unwrap_or_default();
+                        let (place, modern) = match pins.get(&mac) {
+                            Some((bus, slot, modern)) => (Some((bus.clone(), *slot)), *modern),
+                            None => (
+                                boot_network_slot(&self.config, index),
+                                !super::cmdline_generator::cold_plug_disables_modern(),
+                            ),
+                        };
+                        if let Some((bridge, slot)) = place {
+                            qmp.record_network_device(
+                                &bridge,
+                                slot,
+                                &network.config.host_dev_name,
+                                &mac,
+                                modern,
+                            );
+                        }
+                        index += 1;
+                    }
+                }
+                // Nova Kata (ADR-052): a network device hot-plugged before
+                // the transfer takes the place it had on the source, and
+                // so does a disk (ADR-058).
+                qmp.set_network_pins(pins);
+                qmp.set_block_pins(
+                    self.incoming
+                        .as_ref()
+                        .map(|incoming| incoming.block_places())
+                        .unwrap_or_default(),
+                );
                 self.qmp = Some(qmp);
             }
             Err(e) => {
@@ -662,6 +1338,49 @@ impl QemuInner {
         }
     }
 
+    /// What QEMU is on the host (ADR-064): all it opens by a path.
+    fn prepare_jail(&self) -> Result<(VmmUser, VmmJail)> {
+        let user = VmmUser::allocate(&self.id)?;
+        let root = Path::new(&crate::utils::get_sandbox_path(&self.id)).join("vmm");
+        let mut jail = VmmJail::new(&root, &user, &self.config.path)?;
+        // The firmware and option ROMs of Kata's QEMU, found from its binary.
+        if let Some(prefix) = Path::new(&self.config.path).parent().and_then(Path::parent) {
+            let data = prefix.join("share/kata-qemu");
+            if data.is_dir() {
+                jail.add_read_only(&data.to_string_lossy())?;
+            }
+        }
+        let boot = &self.config.boot_info;
+        let files = [&boot.kernel, &boot.image, &boot.initrd, &boot.firmware];
+        for file in files
+            .iter()
+            .copied()
+            .chain(&self.config.machine_info.pflashes)
+        {
+            if !file.is_empty() {
+                jail.add_read_only(file)?;
+            }
+        }
+        let mut pins_memory = false;
+        for device in &self.devices {
+            if let DeviceType::Vfio(vfio) = device {
+                for host in &vfio.devices {
+                    jail.add_vfio(&format!("{}:{}", host.domain, host.bus_slot_func))?;
+                    pins_memory = true;
+                }
+            }
+        }
+        if pins_memory {
+            // All of the guest's memory, and the image it maps.
+            jail.set_memlock(
+                memlock_limit_with_headroom(megs_to_bytes(self.config.memory_info.default_memory))
+                    .saturating_add(1 << 30),
+            );
+        }
+        info!(sl!(), "QEMU's host user is {}", user.id());
+        Ok((user, jail))
+    }
+
     pub(crate) async fn stop_vm(&mut self) -> Result<()> {
         info!(sl!(), "Stopping QEMU VM");
 
@@ -739,6 +1458,10 @@ impl QemuInner {
     }
 
     pub(crate) fn resume_vm(&mut self) -> Result<()> {
+        // Nova Kata (ADR-052): a device exported for the source's copy is
+        // the guest's alone once it runs.
+        self.migration_exports_stop()
+            .context("end the exports before the resume")?;
         let qmp = self.qmp.as_mut().ok_or(anyhow!("qmp not initialized"))?;
         qmp.qmp_cont().context("resume vm")
     }
@@ -1361,6 +2084,8 @@ impl QemuInner {
                     driver,
                     logical_sector_size,
                     physical_sector_size,
+                    io_limits,
+                    serial_override,
                 ) = {
                     let cfg = &block_device.lock().await.config;
                     (
@@ -1378,6 +2103,8 @@ impl QemuInner {
                         self.config.blockdev_info.block_device_driver.clone(),
                         cfg.logical_sector_size,
                         cfg.physical_sector_size,
+                        cfg.io_limits,
+                        cfg.serial_override.clone(),
                     )
                 };
 
@@ -1412,6 +2139,8 @@ impl QemuInner {
                         physical_sector_size,
                         &source,
                         iothread,
+                        io_limits.as_ref(),
+                        Some(serial_override.as_str()),
                     )
                     .context("hotplug block device")?;
 
@@ -1589,6 +2318,12 @@ impl Persist for QemuInner {
             netns: None,
 
             exit_notify: Some(exit_notify),
+            incoming: None,
+            copy: None,
+            exports: Vec::new(),
+            nbd_socket: None,
+            vmm_user: None,
+            disk_synced: false,
         })
     }
 }
@@ -1782,5 +2517,141 @@ mod tests {
             }
             None => assert!(warnings.is_empty()),
         }
+    }
+}
+
+// SPDX-License-Identifier: Apache-2.0
+// Included in qemu::inner on the pinned runtime-rs source.
+
+fn validate_growth_device(device: &crate::BlockDeviceModern) -> Result<()> {
+    // A structured VMDK layout means a composed, non-raw source (Kata 4.2.0).
+    if device.device_id.is_empty()
+        || device.attach_count != 1
+        || device.config.is_readonly
+        || device.config.source != crate::virtio_blk_modern::BlockSourceFormat::Raw
+        || device.config.major < 0
+        || device.config.minor < 0
+    {
+        return Err(anyhow!(
+            "block growth requires one attached writable raw device with known identity"
+        ));
+    }
+    Ok(())
+}
+
+nix::ioctl_read!(growth_block_size, 0x12, 114, u64);
+
+impl QemuInner {
+    // Nova Kata (ADR-044). The device is one hotplug_device added, or one of
+    // the command line, which carries the same names.
+    pub(crate) async fn remove_network_device(
+        &mut self,
+        device: crate::NetworkDevice,
+    ) -> Result<()> {
+        info!(
+            sl!(),
+            "QemuInner::remove_network_device() {}", device.config.host_dev_name
+        );
+        self.qmp
+            .as_mut()
+            .context("network removal requires connected QMP")?
+            .hotunplug_network_device(&device.config.host_dev_name)?;
+        self.devices.retain(|d| {
+            !matches!(d, DeviceType::Network(n)
+                if n.config.host_dev_name == device.config.host_dev_name)
+        });
+        Ok(())
+    }
+
+    pub(crate) async fn grow_block_device(
+        &mut self,
+        device: DeviceType,
+        requested: u64,
+    ) -> Result<()> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+        let DeviceType::BlockModern(shared) = device else {
+            return Err(anyhow!("block growth unsupported for this device type"));
+        };
+        let device = shared.lock().await;
+        validate_growth_device(&device)?;
+        // Keep the native block handle locked and the verified descriptor alive
+        // through the QMP operation. Never remap or resize the storage backend.
+        let source = &device.config.path_on_host;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            // The path is the gateway's stable alias of the mapping, a link:
+            // the device is held to its identity by its numbers below.
+            .custom_flags(libc::O_CLOEXEC)
+            .open(source)?;
+        let metadata = file.metadata()?;
+        if !metadata.file_type().is_block_device()
+            || libc::major(metadata.rdev()) as i64 != device.config.major
+            || libc::minor(metadata.rdev()) as i64 != device.config.minor
+        {
+            return Err(anyhow!("block growth host device identity changed"));
+        }
+        let mut host_bytes = 0_u64;
+        unsafe { growth_block_size(file.as_raw_fd(), &mut host_bytes) }
+            .context("read owned host block capacity")?;
+        let qemu_pid = self.get_vmm_master_tid().await?;
+        self.qmp
+            .as_mut()
+            .context("block growth requires connected QMP")?
+            .grow_block_device(
+                device.config.index,
+                qemu_pid,
+                device.config.major,
+                device.config.minor,
+                host_bytes,
+                requested,
+            )
+    }
+}
+
+#[cfg(test)]
+mod nova_block_growth_device_tests {
+    use super::*;
+
+    fn attached() -> crate::BlockDeviceModern {
+        crate::BlockDeviceModern {
+            device_id: "owned".into(),
+            attach_count: 1,
+            config: crate::BlockConfigModern {
+                major: 252,
+                minor: 1,
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn only_exclusive_attached_raw_writable_device_is_admitted() {
+        assert!(validate_growth_device(&attached()).is_ok());
+        for count in [0, 2, u64::MAX] {
+            let mut device = attached();
+            device.attach_count = count;
+            assert!(validate_growth_device(&device).is_err());
+        }
+        let mut device = attached();
+        device.config.is_readonly = true;
+        assert!(validate_growth_device(&device).is_err());
+        let mut device = attached();
+        device.config.source =
+            crate::virtio_blk_modern::BlockSourceFormat::Vmdk(Default::default());
+        assert!(validate_growth_device(&device).is_err());
+    }
+
+    #[test]
+    fn missing_device_identity_is_refused() {
+        let mut device = attached();
+        device.device_id.clear();
+        assert!(validate_growth_device(&device).is_err());
+        let mut device = attached();
+        device.config.major = -1;
+        assert!(validate_growth_device(&device).is_err());
+        let mut device = attached();
+        device.config.minor = -1;
+        assert!(validate_growth_device(&device).is_err());
     }
 }

@@ -4,7 +4,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-use std::time::Duration;
 use std::{collections::HashMap, path::Path, process::Stdio, sync::Arc};
 
 use anyhow::{anyhow, Context, Result};
@@ -14,10 +13,8 @@ use tokio::{
     process::{Child, Command},
     sync::{
         mpsc::{channel, Receiver, Sender},
-        watch, Mutex, RwLock,
+        Mutex, RwLock,
     },
-    task::JoinHandle,
-    time::timeout,
 };
 
 use agent::Storage;
@@ -38,8 +35,6 @@ use crate::share_fs::{
     VIRTIO_FS,
 };
 
-const VIRTIOFSD_STOP_TIMEOUT: Duration = Duration::from_secs(5);
-
 #[derive(Debug, Clone)]
 pub struct ShareVirtioFsStandaloneConfig {
     id: String,
@@ -54,8 +49,7 @@ pub struct ShareVirtioFsStandaloneConfig {
 
 #[derive(Default, Debug)]
 struct ShareVirtioFsStandaloneInner {
-    stop_tx: Option<watch::Sender<bool>>,
-    watcher: Option<JoinHandle<Result<()>>>,
+    process: Option<VirtiofsProcess>,
 }
 
 pub(crate) struct ShareVirtioFsStandalone {
@@ -87,25 +81,13 @@ impl ShareVirtioFsStandalone {
             .to_str()
             .ok_or_else(|| anyhow!("convert source path {:?} to str failed", source_path))?;
 
-        let mut args: Vec<String> = vec![
-            String::from("--socket-path"),
-            String::from(sock_path),
-            String::from("--shared-dir"),
-            String::from(shared_dir),
-            String::from("--cache"),
-            self.config.virtio_fs_cache.clone(),
-        ];
-
-        if !self.config.virtio_fs_extra_args.is_empty() {
-            let mut extra_args: Vec<String> = self.config.virtio_fs_extra_args.clone();
-            args.append(&mut extra_args);
-        }
-
-        if !disable_guest_selinux {
-            args.push(String::from("--xattr"));
-        }
-
-        Ok(args)
+        Ok(virtiofsd_base_args(
+            sock_path,
+            shared_dir,
+            &self.config.virtio_fs_cache,
+            &self.config.virtio_fs_extra_args,
+            disable_guest_selinux,
+        ))
     }
 
     async fn setup_virtiofsd(&self, h: &dyn Hypervisor) -> Result<()> {
@@ -149,16 +131,16 @@ impl ShareVirtioFsStandalone {
         }
 
         let mut inner = self.inner.write().await;
-        if inner.watcher.is_some() {
+        if inner.process.is_some() {
             return Err(anyhow!("virtiofsd already initialized"));
         }
-        let child = child_cmd.spawn().context("spawn virtiofsd")?;
+        let child = child_cmd
+            .process_group(0)
+            .spawn()
+            .context("spawn virtiofsd")?;
 
         let (tx, mut rx): (Sender<Result<()>>, Receiver<Result<()>>) = channel(100);
-        let (stop_tx, stop_rx) = watch::channel(false);
-        let watcher = tokio::spawn(run_virtiofsd(child, tx, stop_rx));
-        inner.stop_tx = Some(stop_tx);
-        inner.watcher = Some(watcher);
+        inner.process = Some(VirtiofsProcess::spawn_group_leader(child, tx));
         drop(inner);
 
         if is_rootless() {
@@ -199,55 +181,62 @@ impl ShareVirtioFsStandalone {
     async fn shutdown_virtiofsd(&self) -> Result<()> {
         let mut inner = self.inner.write().await;
 
-        if let Some(stop_tx) = inner.stop_tx.as_ref() {
-            let _ = stop_tx.send(true);
+        if let Some(process) = inner.process.as_mut() {
+            // Once the VMM is gone the daemon ends by itself, after its
+            // sandbox child: killing only the parent breaks that wait. One
+            // whose VMM never connected is killed, with its group.
+            if let Err(err) = process.stop().await {
+                warn!(sl!(), "virtiofsd did not end by itself: {err:#}");
+                process
+                    .kill_group()
+                    .await
+                    .context("kill and reap virtiofsd")?;
+            }
         }
-        if let Some(watcher) = inner.watcher.as_mut() {
-            timeout(VIRTIOFSD_STOP_TIMEOUT, watcher)
-                .await
-                .context("timed out waiting for virtiofsd to exit")?
-                .context("virtiofsd watcher failed")??;
-        }
-        inner.stop_tx = None;
-        inner.watcher = None;
+        inner.process = None;
 
         Ok(())
     }
 }
 
-async fn run_virtiofsd(
-    mut child: Child,
-    tx: Sender<Result<()>>,
-    mut stop_rx: watch::Receiver<bool>,
-) -> Result<()> {
-    let stderr = child.stderr.take().context("capture virtiofsd stderr")?;
-    let reader = tokio::spawn(async move {
-        let mut lines = BufReader::new(stderr).lines();
-        while let Some(buffer) = lines.next_line().await.context("read next line")? {
-            let trim_buffer = buffer.trim_end();
-            if !trim_buffer.is_empty() {
-                info!(sl!(), "source: virtiofsd {}", trim_buffer);
-            }
-            if buffer.contains("Waiting for vhost-user socket connection") {
-                let _ = tx.send(Ok(())).await;
-            }
-        }
-        Ok::<(), anyhow::Error>(())
-    });
+/// The virtiofsd arguments common to the sandbox daemon and the Nova share
+/// daemons (ADR-045): socket, shared directory, cache mode, the configured
+/// extra arguments and `--xattr` unless guest SELinux is disabled.
+pub(crate) fn virtiofsd_base_args(
+    sock_path: &str,
+    shared_dir: &str,
+    cache: &str,
+    extra_args: &[String],
+    disable_guest_selinux: bool,
+) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        String::from("--socket-path"),
+        String::from(sock_path),
+        String::from("--shared-dir"),
+        String::from(shared_dir),
+        String::from("--cache"),
+        cache.to_string(),
+    ];
 
-    let status = tokio::select! {
-        status = child.wait() => status.context("wait for virtiofsd").map(|_| ()),
-        _ = async {
-            while !*stop_rx.borrow_and_update() {
-                if stop_rx.changed().await.is_err() {
-                    break;
-                }
-            }
-        } => child.kill().await.context("kill virtiofsd"),
-    };
-    reader.abort();
-    status
+    args.extend(extra_args.iter().cloned());
+
+    // Nova Kata (ADR-052): QEMU live-migrates virtiofsd's state; the
+    // destination finds every inode the guest has open by its path in the
+    // same shared directory, and a migration fails rather than leave the
+    // guest an inode it cannot reach.
+    if !extra_args.iter().any(|arg| arg.starts_with("--migration-")) {
+        args.push(String::from("--migration-mode=find-paths"));
+        args.push(String::from("--migration-on-error=abort"));
+    }
+
+    if !disable_guest_selinux {
+        args.push(String::from("--xattr"));
+    }
+
+    args
 }
+
+include!("virtiofs_process.rs");
 
 #[async_trait]
 impl ShareFs for ShareVirtioFsStandalone {
@@ -308,50 +297,46 @@ impl ShareFs for ShareVirtioFsStandalone {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::sync::oneshot;
 
-    #[tokio::test]
-    async fn shutdown_waits_for_virtiofsd_and_can_repeat() {
+    async fn started(script: &str) -> ShareVirtioFsStandalone {
         let share = ShareVirtioFsStandalone::new("test", &SharedFsInfo::default()).unwrap();
-        let child = Command::new("sleep")
-            .arg("30")
+        let child = Command::new("sh")
+            .args(["-c", script])
             .stderr(Stdio::piped())
+            .process_group(0)
             .spawn()
             .unwrap();
         let (tx, _rx) = channel(1);
-        let (stop_tx, stop_rx) = watch::channel(false);
-        let watcher = tokio::spawn(run_virtiofsd(child, tx, stop_rx));
-        {
-            let mut inner = share.inner.write().await;
-            inner.stop_tx = Some(stop_tx);
-            inner.watcher = Some(watcher);
-        }
+        share.inner.write().await.process = Some(VirtiofsProcess::spawn_group_leader(child, tx));
+        share
+    }
 
+    #[tokio::test]
+    async fn shutdown_waits_for_virtiofsd_and_can_repeat() {
+        let share = started("sleep 1").await;
         share.shutdown_virtiofsd().await.unwrap();
-        let inner = share.inner.read().await;
-        assert!(inner.stop_tx.is_none());
-        assert!(inner.watcher.is_none());
-        drop(inner);
+        assert!(share.inner.read().await.process.is_none());
         share.shutdown_virtiofsd().await.unwrap();
     }
 
     #[tokio::test]
-    async fn shutdown_keeps_watcher_after_cancellation() {
-        let share = ShareVirtioFsStandalone::new("test", &SharedFsInfo::default()).unwrap();
-        let (tx, rx) = oneshot::channel::<()>();
-        share.inner.write().await.watcher = Some(tokio::spawn(async move {
-            rx.await.context("wait for test release")?;
-            Ok(())
-        }));
-
-        assert!(
-            timeout(Duration::from_millis(10), share.shutdown_virtiofsd())
-                .await
-                .is_err()
-        );
-        assert!(share.inner.read().await.watcher.is_some());
-        tx.send(()).unwrap();
+    async fn shutdown_kills_a_virtiofsd_that_does_not_end() {
+        let share = started("sleep 300 & wait").await;
         share.shutdown_virtiofsd().await.unwrap();
-        assert!(share.inner.read().await.watcher.is_none());
+        assert!(share.inner.read().await.process.is_none());
+    }
+
+    #[tokio::test]
+    async fn shutdown_keeps_the_process_after_cancellation() {
+        let share = started("sleep 1").await;
+        assert!(tokio::time::timeout(
+            std::time::Duration::from_millis(10),
+            share.shutdown_virtiofsd()
+        )
+        .await
+        .is_err());
+        assert!(share.inner.read().await.process.is_some());
+        share.shutdown_virtiofsd().await.unwrap();
+        assert!(share.inner.read().await.process.is_none());
     }
 }

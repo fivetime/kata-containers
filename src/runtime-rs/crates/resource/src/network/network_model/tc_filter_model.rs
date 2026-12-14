@@ -94,6 +94,26 @@ impl NetworkModel for TcFilterModel {
         Ok(())
     }
 
+    async fn release(&self, pair: &NetworkPair) -> Result<()> {
+        let (connection, handle, _) = rtnetlink::new_connection().context("new connection")?;
+        let thread_handler = tokio::spawn(connection);
+        defer!({
+            thread_handler.abort();
+        });
+        // The filters of an interface go with its ingress qdisc.
+        for name in [&pair.virt_iface.name, &pair.tap.tap_iface.name] {
+            let index = fetch_index(&handle, name).await?;
+            let mut removal = handle.qdisc().del(index as i32);
+            removal.message_mut().header.parent = netlink_packet_route::tc::TcHandle::INGRESS;
+            removal.message_mut().header.handle = 0xffff0000u32.into();
+            removal
+                .execute()
+                .await
+                .with_context(|| format!("delete ingress qdisc of {name}"))?;
+        }
+        Ok(())
+    }
+
     async fn del(&self, pair: &NetworkPair) -> Result<()> {
         let (connection, handle, _) = rtnetlink::new_connection().context("new connection")?;
         let thread_handler = tokio::spawn(connection);
@@ -106,15 +126,40 @@ impl NetworkModel for TcFilterModel {
             .match_name(pair.virt_iface.name.clone())
             .execute();
         let virt_index = match links.try_next().await {
-            Ok(Some(link)) => link.header.index,
+            Ok(link) => link.map(|link| link.header.index),
+            Err(err) if is_absent(&err) => None,
+            Err(err) => return Err(err.into()),
+        };
+        if let Some(virt_index) = virt_index {
+            let mut removal = handle.qdisc().del(virt_index as i32);
+            removal.message_mut().header.parent = netlink_packet_route::tc::TcHandle::INGRESS;
+            removal.message_mut().header.handle = 0xffff0000u32.into();
+            match removal.execute().await {
+                Ok(()) => {}
+                Err(err) if is_absent(&err) => {}
+                Err(err) => return Err(err).context("delete peer ingress qdisc"),
+            }
+        }
+
+        // NetworkPair created this persistent TAP. Removing only the veth
+        // qdisc leaves it in a caller-owned namespace and breaks the next boot.
+        let name = &pair.tap.tap_iface.name;
+        let mut links = handle.link().get().match_name(name.clone()).execute();
+        match links.try_next().await {
+            Ok(Some(_)) => {}
             Ok(None) => return Ok(()),
             Err(err) if is_absent(&err) => return Ok(()),
             Err(err) => return Err(err.into()),
-        };
-        match handle.qdisc().del(virt_index as i32).execute().await {
+        }
+        let tap = crate::network::network_pair::get_link_by_name(&handle, name).await?;
+        let mac = crate::network::utils::get_mac_addr(&tap.attrs().hardware_addr)?;
+        if tap.r#type() != "tuntap" || mac != pair.virt_iface.hard_addr {
+            anyhow::bail!("owned TAP identity changed before detach");
+        }
+        match handle.link().del(tap.attrs().index).execute().await {
             Ok(()) => {}
             Err(err) if is_absent(&err) => {}
-            Err(err) => return Err(err.into()),
+            Err(err) => return Err(err).context("delete owned TAP"),
         }
         Ok(())
     }

@@ -13,6 +13,14 @@ const CH_API_SOCKET_NAME: &str = "ch-api.sock";
 // Containers agent running inside the CH hosted VM.
 const CH_VM_SOCKET_NAME: &str = "ch-vm.sock";
 
+// The one directory of the host the VMM writes (Nova Kata, ADR-064): the
+// sockets it makes itself.
+const CH_SOCKET_DIR: &str = "vmm-run";
+
+pub fn get_vmm_socket_dir(id: &str) -> String {
+    [get_sandbox_path(id).as_str(), CH_SOCKET_DIR].join("/")
+}
+
 // Return the path for a _hypothetical_ API socket path:
 // the path does *not* exist yet, and for this reason safe-path cannot be
 // used.
@@ -28,9 +36,7 @@ pub fn get_api_socket_path(id: &str) -> Result<String> {
 // the path does *not* exist yet, and for this reason safe-path cannot be
 // used.
 pub fn get_vsock_path(id: &str) -> Result<String> {
-    let sandbox_path = get_sandbox_path(id);
-
-    let path = [&sandbox_path, CH_VM_SOCKET_NAME].join("/");
+    let path = [get_vmm_socket_dir(id).as_str(), CH_VM_SOCKET_NAME].join("/");
 
     Ok(path)
 }

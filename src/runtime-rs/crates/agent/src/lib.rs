@@ -28,6 +28,7 @@ pub use types::{
     UpdateStorageTlsRequest, VersionCheckResponse, VolumeStatsRequest, VolumeStatsResponse,
     WaitProcessRequest, WaitProcessResponse, WriteStreamRequest, WriteStreamResponse,
 };
+pub use types::{AttachBlockDeviceRequest, DetachBlockDeviceRequest};
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -78,6 +79,8 @@ pub trait Agent: AgentManager + HealthService + Send + Sync {
     async fn start_container(&self, req: ContainerID) -> Result<Empty>;
     async fn stats_container(&self, req: ContainerID) -> Result<StatsContainerResponse>;
     async fn update_container(&self, req: UpdateContainerRequest) -> Result<Empty>;
+    async fn attach_block_device(&self, req: AttachBlockDeviceRequest) -> Result<Empty>;
+    async fn detach_block_device(&self, req: DetachBlockDeviceRequest) -> Result<Empty>;
 
     // process
     async fn exec_process(&self, req: ExecProcessRequest) -> Result<Empty>;
@@ -111,3 +114,6 @@ pub trait Agent: AgentManager + HealthService + Send + Sync {
         req: GetDiagnosticDataRequest,
     ) -> Result<GetDiagnosticDataResponse>;
 }
+
+#[cfg(test)]
+mod block_attach_agent_tests;

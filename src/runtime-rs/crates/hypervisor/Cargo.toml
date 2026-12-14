@@ -31,14 +31,17 @@ qapi-spec = "0.3.2"
 rand = { workspace = true }
 regex = "1"
 rust-ini = "0.18.0"
+rustls = { default-features = false, features = ["logging", "ring", "std", "tls12"], version = "0.23" }
 seccompiler = "0.5.0"
 serde = { workspace = true }
 serde_json = { workspace = true }
 slog = { workspace = true }
 slog-scope = { workspace = true }
 thiserror = { workspace = true }
-tokio = { features = ["fs", "io-util", "process", "sync"], workspace = true }
+tokio = { features = ["fs", "io-util", "process", "rt-multi-thread", "sync"], workspace = true }
 tracing = { workspace = true }
+# Nova Kata (ADR-052): TLS of a live migration's connections.
+tokio-rustls = { default-features = false, features = ["logging", "ring", "tls12"], version = "0.26" }
 ttrpc = { features = ["async"], workspace = true }
 virtio-bindings = { workspace = true }
 vmm-sys-util = "0.15.0"
@@ -77,12 +80,16 @@ dragonball = { features = [
   "host-device",
   "hotplug",
   "vhost-net",
+  # Nova shares (ADR-045): an external virtiofsd per share.
+  "vhost-user-fs",
   "vhost-user-net",
   "virtio-balloon",
   "virtio-blk",
   "virtio-fs",
   "virtio-mem",
   "virtio-net",
+  # The guest image without a virtio-blk name (ADR-058).
+  "virtio-pmem",
   "virtio-rng",
   "virtio-vsock",
 ], optional = true, workspace = true }

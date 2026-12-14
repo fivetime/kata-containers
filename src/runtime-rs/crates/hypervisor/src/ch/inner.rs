@@ -64,6 +64,18 @@ pub struct CloudHypervisorInner {
     pub(crate) guest_memory_block_size_mb: u32,
 
     pub(crate) exit_notify: Option<mpsc::Sender<i32>>,
+
+    /// Nova Kata (ADR-052): the migration this VM receives, if any; the
+    /// transfer under way or ended; the bridge a cancel aborts.
+    pub(crate) incoming: Option<crate::migration::MigrateIn>,
+    pub(crate) transfer: Option<super::migration::Transfer>,
+    pub(crate) bridge: Option<tokio::task::AbortHandle>,
+    pub(crate) migration_tasks: Vec<JoinHandle<()>>,
+
+    /// Nova Kata (ADR-064): the host user of the VMM, held as long as the
+    /// shim may have one running, and the tree of the running VMM.
+    pub(crate) vmm_user: Option<crate::vmm_jail::VmmUser>,
+    pub(crate) vmm_tree: Option<crate::vmm_jail::VmmTree>,
 }
 
 const CH_DEFAULT_TIMEOUT_SECS: u32 = 10;
@@ -103,17 +115,20 @@ impl CloudHypervisorInner {
             shutdown_rx: Some(rx),
             tasks: None,
             guest_memory_block_size_mb: 0,
+            incoming: None,
+            transfer: None,
+            bridge: None,
+            migration_tasks: vec![],
+            vmm_user: None,
+            vmm_tree: None,
 
             exit_notify,
         }
     }
 
-    pub fn set_hypervisor_config(&mut self, mut config: HypervisorConfig) {
-        // virtio-pmem is not supported for Cloud Hypervisor.
-        if config.boot_info.vm_rootfs_driver == crate::VM_ROOTFS_DRIVER_PMEM {
-            config.boot_info.vm_rootfs_driver = crate::VM_ROOTFS_DRIVER_BLK.to_string();
-        }
-
+    pub fn set_hypervisor_config(&mut self, config: HypervisorConfig) {
+        // virtio-pmem is kept: the guest image takes no virtio-blk name
+        // (Nova Kata, ADR-058).
         self.config = config;
     }
 

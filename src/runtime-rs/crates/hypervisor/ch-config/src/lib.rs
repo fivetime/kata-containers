@@ -159,6 +159,9 @@ pub struct DiskConfig {
     pub rate_limiter_config: Option<RateLimiterConfig>,
     #[serde(default)]
     pub id: Option<String>,
+    /// The disk's virtio serial; None lets Cloud Hypervisor derive one from
+    /// the backing file's device and inode numbers, an empty one gives the
+    /// guest none (Nova Kata ADR-058).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub serial: Option<String>,
     // For testing use only. Not exposed in API.

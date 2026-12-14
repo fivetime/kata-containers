@@ -9,6 +9,7 @@ use anyhow::{anyhow, Context, Result};
 use api_client::simple_api_full_command_with_fds_and_response;
 
 use serde::{Deserialize, Serialize};
+use std::num::NonZeroU64;
 use std::os::{fd::RawFd, unix::net::UnixStream};
 use tokio::sync::Mutex;
 use tokio::task;
@@ -55,6 +56,73 @@ async fn api_command(
     .await?;
 
     result
+}
+
+/// A command on a connection of its own, for a call that lasts as long as
+/// a live migration (Nova Kata, ADR-052): the shared connection stays free.
+async fn api_command_on(
+    api_socket_path: &str,
+    method: &'static str,
+    endpoint: &'static str,
+    body: Option<String>,
+) -> Result<Option<String>> {
+    let path = api_socket_path.to_string();
+    task::spawn_blocking(move || -> Result<Option<String>> {
+        let mut socket =
+            UnixStream::connect(&path).with_context(|| format!("connect to {path}"))?;
+        simple_api_full_command_with_fds_and_response(
+            &mut socket,
+            method,
+            endpoint,
+            body.as_deref(),
+            &[],
+        )
+        .map_err(|e| anyhow!(e))
+    })
+    .await?
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VmSendMigrationData {
+    pub destination_url: String,
+    /// The downtime to aim for: the VM is stopped for the last copy once it
+    /// is expected to fit.
+    pub downtime_ms: NonZeroU64,
+    /// How long the copies may take to get there, and whether the migration
+    /// is cancelled then ("Cancel") or completes anyway ("Ignore").
+    pub timeout_s: NonZeroU64,
+    pub timeout_strategy: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VmReceiveMigrationData {
+    pub receiver_url: String,
+}
+
+pub async fn cloud_hypervisor_vm_send_migration_on(
+    api_socket_path: &str,
+    data: VmSendMigrationData,
+) -> Result<Option<String>> {
+    let body = serde_json::to_string(&data)?;
+    api_command_on(api_socket_path, "PUT", "vm.send-migration", Some(body)).await
+}
+
+pub async fn cloud_hypervisor_vm_receive_migration_on(
+    api_socket_path: &str,
+    data: VmReceiveMigrationData,
+) -> Result<Option<String>> {
+    let body = serde_json::to_string(&data)?;
+    api_command_on(api_socket_path, "PUT", "vm.receive-migration", Some(body)).await
+}
+
+pub async fn cloud_hypervisor_vm_pause_on(api_socket_path: &str) -> Result<Option<String>> {
+    api_command_on(api_socket_path, "PUT", "vm.pause", None).await
+}
+
+pub async fn cloud_hypervisor_vm_info_on(api_socket_path: &str) -> Result<VmInfo> {
+    let response = api_command_on(api_socket_path, "GET", "vm.info", None).await?;
+    let vm_info = response.ok_or(anyhow!("failed to get vminfo"))?;
+    serde_json::from_str(&vm_info).with_context(|| format!("failed to serde {vm_info}"))
 }
 
 pub async fn cloud_hypervisor_vmm_ping(api_socket: &ApiSocket) -> Result<Option<String>> {
