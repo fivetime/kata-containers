@@ -1,0 +1,22 @@
+Subject: [PATCH] dragonball: initialize the device reply for every request
+
+The reply belongs to the connection and is reused across requests. PCI
+success handlers do not assign ret, so a preceding ENODEV poisons later
+successful requests. Clear the complete reply before dispatch, including
+payload from a previous operation. Reject invalid protocol versions explicitly.
+
+diff --git a/drivers/misc/dragonball/upcall_srv/dragonball_device_manager.c b/drivers/misc/dragonball/upcall_srv/dragonball_device_manager.c
+--- a/drivers/misc/dragonball/upcall_srv/dragonball_device_manager.c
++++ b/drivers/misc/dragonball/upcall_srv/dragonball_device_manager.c
+@@ -681,7 +681,11 @@ static void db_devmgr_process(struct devmgr_req *req,
+ 	struct devmgr_msg_header *req_mh = &req->msg_header;
+ 	struct devmgr_msg_header *rep_mh = &rep->msg_header;
+ 
++	/* The connection reuses this buffer across independent requests. */
++	memset(rep, 0, sizeof(*rep));
++
+ 	if (req_mh->magic_version != DEVMGR_MAGIC_VERSION) {
++		rep->ret = -EINVAL;
+ 		_fill_msg_header(rep_mh, 0, req->msg_header.msg_type, 0);
+ 		return;
+ 	}

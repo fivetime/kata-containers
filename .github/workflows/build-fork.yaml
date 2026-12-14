@@ -27,6 +27,8 @@ jobs:
       - uses: actions/checkout@v6
 
       # With the options install_kernel of kata-deploy-binaries.sh has for x86_64.
+      # Dragonball plugs devices into a running guest by patches of its own, so
+      # it has a kernel of its own, as in the releases of Kata Containers.
       - name: Build
         run: |
           cp ci/install_yq.sh tools/packaging/static-build/kernel/
@@ -35,14 +37,21 @@ jobs:
           docker run --rm -v "$PWD:/src" -w /src -e VERSION="$version" \
             -e DESTDIR=/src/kernel-out -e PREFIX=/opt/kata kata-fork-kernel bash -exc '
               git config --global --add safe.directory /src
-              for step in setup build install; do
-                tools/packaging/kernel/build-kernel.sh -a x86_64 -x -m -f -v "$VERSION" $step
-              done
-              for option in NFS_V4_2 TLS; do grep "^CONFIG_$option=y" kata-linux-*/.config; done
               mkdir /src/out
-              cp -L kernel-out/opt/kata/share/kata-containers/vmlinux.container /src/out/vmlinux
-              cp -L kernel-out/opt/kata/share/kata-containers/vmlinuz.container /src/out/vmlinuz
-              cp kata-linux-*/.config /src/out/kernel.config'
+              kernel() { # <suffix of the build> <suffix of the files> <options>
+                for step in setup build install; do
+                  tools/packaging/kernel/build-kernel.sh -a x86_64 -x -m -f -v "$VERSION" ${@:3} $step
+                done
+                for option in NFS_V4_2 TLS ISO9660_FS; do grep "^CONFIG_$option=y" kata-linux-*/.config; done
+                for image in vmlinux vmlinuz; do
+                  cp -L "kernel-out/opt/kata/share/kata-containers/$image$1.container" "/src/out/$image$2"
+                done
+                cp kata-linux-*/.config "/src/out/kernel$2.config"
+                grep "^CONFIG_DRAGONBALL_UPCALL_SRV=y" "/src/out/kernel$2.config" || [ -z "$2" ]
+                rm -rf kata-linux-*
+              }
+              kernel "" ""
+              kernel -dragonball-experimental -dragonball -e -t dragonball'
 
       - uses: actions/upload-artifact@v4
         with:
