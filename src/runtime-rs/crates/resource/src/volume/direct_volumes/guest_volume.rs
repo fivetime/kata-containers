@@ -83,14 +83,15 @@ fn shared_mount_point(volume_id: &str) -> String {
     )
 }
 
-/// Pass a larger host device on to the VM.
+/// Where in the guest a volume is mounted that the host knows by `volume_path`,
+/// the bind source a container of the sandbox was given. Nothing if the path
+/// does not name such a volume.
 ///
-/// `volume_path` is the bind source a container of the sandbox was given.
-/// Returns where the volume is mounted in the guest, whose filesystem is
-/// then to be grown; nothing if the path does not name such a volume.
-pub async fn grow_shared_volume(
+/// With `grow` the VM is told first that the host device has become larger.
+pub async fn shared_volume_mount_point(
     device_manager: &RwLock<DeviceManager>,
     volume_path: &str,
+    grow: bool,
 ) -> Result<Option<String>> {
     let Ok(mount_info) = volume_mount_info(volume_path) else {
         return Ok(None);
@@ -98,12 +99,16 @@ pub async fn grow_shared_volume(
     if !is_shared_in_pod(&mount_info) || mount_info.volume_type != KATA_DIRECT_VOLUME_TYPE {
         return Ok(None);
     }
-    let config = device_manager
-        .read()
-        .await
-        .resize_block_device(&mount_info.device)
-        .await
-        .with_context(|| format!("resize the device of {volume_path}"))?;
+    let device_manager = device_manager.read().await;
+    let config = if grow {
+        device_manager.resize_block_device(&mount_info.device).await
+    } else {
+        device_manager
+            .find_block_device(&mount_info.device)
+            .await
+            .map(|(_, config)| config)
+    }
+    .with_context(|| format!("the device of {volume_path}"))?;
     Ok(Some(shared_mount_point(
         &agent_storage_source_from_block_config(&config)?,
     )))

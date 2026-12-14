@@ -87,7 +87,7 @@ use resource::manager::ManagerArgs;
 use resource::network::{
     dan_config_path, remove_kata_links, DanNetworkConfig, NetworkConfig, NetworkWithNetNsConfig,
 };
-use resource::volume::direct_volumes::guest_volume::grow_shared_volume;
+use resource::volume::direct_volumes::guest_volume::shared_volume_mount_point;
 use resource::{ResourceConfig, ResourceManager};
 use runtime_spec as spec;
 use std::collections::HashSet;
@@ -2297,8 +2297,12 @@ impl Sandbox for VirtSandbox {
     }
 
     async fn direct_volume_stats(&self, volume_guest_path: &str) -> Result<String> {
+        // A caller on the host knows the volume by its bind source.
+        let device_manager = self.resource_manager.get_device_manager().await;
+        let guest_path =
+            shared_volume_mount_point(&device_manager, volume_guest_path, false).await?;
         let req: agent::VolumeStatsRequest = VolumeStatsRequest {
-            volume_guest_path: volume_guest_path.to_string(),
+            volume_guest_path: guest_path.unwrap_or_else(|| volume_guest_path.to_string()),
         };
         let result = self
             .agent
@@ -2312,7 +2316,7 @@ impl Sandbox for VirtSandbox {
         // A caller on the host knows the volume by its bind source.
         let device_manager = self.resource_manager.get_device_manager().await;
         if let Some(guest_path) =
-            grow_shared_volume(&device_manager, &resize_req.volume_guest_path).await?
+            shared_volume_mount_point(&device_manager, &resize_req.volume_guest_path, true).await?
         {
             resize_req.volume_guest_path = guest_path;
         }
