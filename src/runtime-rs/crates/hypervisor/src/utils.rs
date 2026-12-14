@@ -7,7 +7,7 @@
 use std::{
     collections::HashSet,
     fs::{metadata as fs_metadata, set_permissions, File, OpenOptions, Permissions},
-    io,
+    io::{self, Seek, SeekFrom},
     os::{
         fd::{BorrowedFd, RawFd},
         unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
@@ -45,6 +45,13 @@ pub fn remove_dir_all_if_exists(path: impl AsRef<Path>) -> Result<()> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(err.into()),
     }
+}
+
+/// The size in bytes of a block device or disk image.
+pub(crate) fn block_size_on_host(path: &str) -> Result<u64> {
+    File::open(path)
+        .and_then(|mut f| f.seek(SeekFrom::End(0)))
+        .with_context(|| format!("size of {path}"))
 }
 
 /// Remove the VM directory of a sandbox. A rootful VMM shares it with the

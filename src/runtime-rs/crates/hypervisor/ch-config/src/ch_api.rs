@@ -136,6 +136,21 @@ pub async fn cloud_hypervisor_vm_blockdev_add(
     api_command(api_socket, "PUT", "vm.add-disk", Some(body), None).await
 }
 
+#[derive(Clone, Deserialize, Serialize, Default, Debug)]
+pub struct VmResizeDiskData {
+    pub id: String,
+    pub desired_size: u64,
+}
+
+/// Tell the VM the size one of its disks has now, in bytes.
+pub async fn cloud_hypervisor_vm_resize_disk(
+    api_socket: &ApiSocket,
+    resize_data: VmResizeDiskData,
+) -> Result<Option<String>> {
+    let body = serde_json::to_string(&resize_data)?;
+    api_command(api_socket, "PUT", "vm.resize-disk", Some(body), None).await
+}
+
 pub async fn cloud_hypervisor_vm_netdev_add(
     api_socket: &ApiSocket,
     net_config: NetConfig,

@@ -1545,7 +1545,6 @@ impl Qmp {
         }
     }
 
-    /// Hotunplug block device.
     /// Tell QEMU, and through it the guest, the size a block device has now.
     pub fn resize_block_device(&mut self, index: u64, size: u64) -> Result<()> {
         let node_name = block_node_name(index);
@@ -1559,6 +1558,7 @@ impl Qmp {
             .map_err(|e| anyhow!("block_resize for {}: {:?}", node_name, e))
     }
 
+    /// Hotunplug block device.
     pub fn hotunplug_block_device(&mut self, block_driver: &str, index: u64) -> Result<()> {
         let node_name = block_node_name(index);
 

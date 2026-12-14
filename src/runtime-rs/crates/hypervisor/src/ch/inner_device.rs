@@ -7,7 +7,7 @@
 use super::inner::CloudHypervisorInner;
 use crate::device::pci_path::PciPath;
 use crate::device::DeviceType;
-use crate::utils::open_named_tuntap;
+use crate::utils::{block_size_on_host, open_named_tuntap};
 use crate::utils::{check_unix_socket_path_len, link_rootless_vmm_socket};
 use crate::virtio_blk_modern::BlockSourceFormat;
 use crate::HybridVsockDevice;
@@ -24,7 +24,8 @@ use ch_config::ch_api::cloud_hypervisor_vm_device_add;
 use ch_config::ch_api::{
     cloud_hypervisor_vm_blockdev_add, cloud_hypervisor_vm_device_remove,
     cloud_hypervisor_vm_fs_add, cloud_hypervisor_vm_netdev_add_with_fds,
-    cloud_hypervisor_vm_vsock_add, PciDeviceInfo, VmRemoveDeviceData,
+    cloud_hypervisor_vm_resize_disk, cloud_hypervisor_vm_vsock_add, PciDeviceInfo,
+    VmRemoveDeviceData, VmResizeDiskData,
 };
 use ch_config::convert::{DEFAULT_DISK_QUEUES, DEFAULT_DISK_QUEUE_SIZE, DEFAULT_NUM_PCI_SEGMENTS};
 use ch_config::DiskConfig;
@@ -143,7 +144,28 @@ impl CloudHypervisorInner {
         }
     }
 
-    pub(crate) async fn update_device(&mut self, _device: DeviceType) -> Result<()> {
+    pub(crate) async fn update_device(&mut self, device: DeviceType) -> Result<()> {
+        if let DeviceType::BlockModern(block) = &device {
+            // The one thing that can change under a plugged block device is
+            // its size.
+            let (device_id, path) = {
+                let block = block.lock().await;
+                (block.device_id.clone(), block.config.path_on_host.clone())
+            };
+            let id = self
+                .device_ids
+                .get(&device_id)
+                .ok_or_else(|| anyhow!("{path} is not plugged; cannot resize it"))?
+                .clone();
+            let desired_size = block_size_on_host(&path)?;
+            cloud_hypervisor_vm_resize_disk(
+                &self.api_socket,
+                VmResizeDiskData { id, desired_size },
+            )
+            .await
+            .with_context(|| format!("resize {path} to {desired_size} bytes"))?;
+        }
+
         Ok(())
     }
 
@@ -685,6 +707,62 @@ mod tests {
             }
         }
         assert!(ch.pending_devices.is_empty());
+    }
+
+    /// A block device that has become larger is announced to the VM with the
+    /// size it has on the host, by the name Cloud Hypervisor gave the disk.
+    #[actix_rt::test]
+    async fn test_update_block_device_resizes_the_disk() {
+        let disk = tempfile::NamedTempFile::new().unwrap();
+        disk.as_file().set_len(3 << 20).unwrap();
+        let device = |path: &str| {
+            DeviceType::BlockModern(Arc::new(Mutex::new(BlockDeviceModern {
+                device_id: "dev1".into(),
+                attach_count: 1,
+                config: BlockConfigModern {
+                    path_on_host: path.into(),
+                    ..Default::default()
+                },
+            })))
+        };
+        let path = disk.path().to_str().unwrap();
+
+        let (ours, mut theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut ch = CloudHypervisorInner {
+            api_socket: Mutex::new(Some(ours)),
+            ..Default::default()
+        };
+        // Not plugged: nothing may be sent.
+        assert!(ch.update_device(device(path)).await.is_err());
+
+        let vmm = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let mut request = String::new();
+            let mut buf = [0u8; 1024];
+            while !request.contains('}') {
+                let n = theirs.read(&mut buf).unwrap();
+                assert_ne!(n, 0, "no request, only {request:?}");
+                request.push_str(std::str::from_utf8(&buf[..n]).unwrap());
+            }
+            theirs.write_all(b"HTTP/1.1 204 \r\n\r\n").unwrap();
+            request
+        });
+        ch.device_ids.insert("dev1".into(), "_disk7".into());
+        ch.update_device(device(path)).await.unwrap();
+        drop(ch);
+
+        let request = vmm.join().unwrap();
+        assert!(
+            request.starts_with("PUT /api/v1/vm.resize-disk HTTP/1.1"),
+            "{}",
+            request
+        );
+        let body = &request[request.find('{').unwrap()..];
+        let body: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({"id": "_disk7", "desired_size": 3 << 20})
+        );
     }
 
     #[rstest]

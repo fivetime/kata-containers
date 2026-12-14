@@ -16,9 +16,9 @@ use crate::{
 };
 
 use crate::utils::{
-    bytes_to_megs, check_unix_socket_path_len, create_dir_all_with_inherit_owner, enter_netns,
-    get_jailer_root, link_rootless_vmm_socket, megs_to_bytes, set_process_credentials,
-    uses_native_ccw_bus, vm_cleanup,
+    block_size_on_host, bytes_to_megs, check_unix_socket_path_len,
+    create_dir_all_with_inherit_owner, enter_netns, get_jailer_root, link_rootless_vmm_socket,
+    megs_to_bytes, set_process_credentials, uses_native_ccw_bus, vm_cleanup,
 };
 
 use anyhow::{anyhow, Context, Result};
@@ -36,7 +36,7 @@ use qapi_qmp::MigrationStatus;
 use std::cmp::Ordering;
 use std::convert::{TryFrom, TryInto};
 use std::fs;
-use std::io::{self, Seek, SeekFrom};
+use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -1535,9 +1535,7 @@ impl QemuInner {
                 let block = block.lock().await;
                 (block.config.index, block.config.path_on_host.clone())
             };
-            let size = fs::File::open(&path)
-                .and_then(|mut f| f.seek(SeekFrom::End(0)))
-                .with_context(|| format!("size of {path}"))?;
+            let size = block_size_on_host(&path)?;
             return self
                 .qmp
                 .as_mut()
