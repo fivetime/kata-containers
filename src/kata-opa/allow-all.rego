@@ -7,13 +7,17 @@ package agent_policy
 
 default AddARPNeighborsRequest := true
 default AddSwapRequest := true
+default AddSwapPathRequest := true
+default AttachBlockDeviceRequest := true
 default CloseStdinRequest := true
 default CopyFileRequest := true
 default CreateContainerRequest := true
 default CreateSandboxRequest := true
 default DestroySandboxRequest := true
+default DetachBlockDeviceRequest := true
 default ExecProcessRequest := true
 default GetDiagnosticDataRequest := true
+default GetIPTablesRequest := true
 default GetMetricsRequest := true
 default GetOOMEventRequest := true
 default GuestDetailsRequest := true
@@ -33,6 +37,7 @@ default ResizeVolumeRequest := true
 default UpdateStorageTlsRequest := true
 default ResumeContainerRequest := true
 default SetGuestDateTimeRequest := true
+default SetIPTablesRequest := true
 default SetPolicyRequest := true
 default SignalProcessRequest := true
 default StartContainerRequest := true
