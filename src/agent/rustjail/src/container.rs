@@ -1258,11 +1258,18 @@ impl BaseContainer for LinuxContainer {
                 update_namespaces(&self.logger, spec, p.pid, &mut self.pinned_namespace_fds)
                     .and_then(|_| {
                         let directory = crate::live_block_device::pin_workload_dev(p.pid)?;
-                        *live_block_nodes = crate::live_block_device::BlockDeviceNodes::capture_created(&directory, spec)?;
+                        *live_block_nodes =
+                            crate::live_block_device::BlockDeviceNodes::capture_created(
+                                &directory, spec,
+                            )?;
                         crate::live_block_device::place_by_id_nodes(&directory, spec)?;
                         crate::live_block_device::create_root_node(&directory, p.pid)?;
-                        crate::live_block_device::create_label_link(&directory, spec,
-                            "io.openstack.nova.kata.config-drive-node.v1", "config-2")?;
+                        crate::live_block_device::create_label_link(
+                            &directory,
+                            spec,
+                            "io.openstack.nova.kata.config-drive-node.v1",
+                            "config-2",
+                        )?;
                         *workload_dev = Some(directory);
                         Ok(())
                     })
@@ -1811,7 +1818,9 @@ impl LinuxContainer {
         if self.status() != ContainerState::Running {
             return Err(anyhow!("live device operation requires running container"));
         }
-        let directory = self.workload_dev.as_ref()
+        let directory = self
+            .workload_dev
+            .as_ref()
             .ok_or_else(|| anyhow!("workload device directory was not captured at creation"))?;
         crate::live_block_device::create_block_node(directory, name, major, minor)
     }
@@ -1924,6 +1933,94 @@ fn set_sysctls(sysctls: &HashMap<String, String>) -> Result<()> {
     }
 
     Ok(())
+}
+
+impl LinuxContainer {
+    pub fn detach_live_block_device(
+        &mut self,
+        attach_id: &str,
+        request_id: &str,
+        phase: &str,
+    ) -> Result<()> {
+        if !matches!(phase, "prepare" | "complete") {
+            return Err(anyhow!("unsupported block detach phase"));
+        }
+        // Read-only replay must succeed after the original operation resumed.
+        if self
+            .live_block_nodes
+            .detach_completed(attach_id, request_id)?
+        {
+            return Ok(());
+        }
+        let directory = self.quiesced_device_directory()?;
+        match phase {
+            "prepare" => self
+                .live_block_nodes
+                .prepare_detach(&directory, attach_id, request_id),
+            "complete" => self.live_block_nodes.complete_detach(attach_id, request_id),
+            _ => Err(anyhow!("unsupported block detach phase")),
+        }
+    }
+
+    /// A Paused status alone does not prove the kernel completed freezing.
+    /// Callers must hold the sandbox operation lock through device inspection.
+    pub fn quiesced_device_directory(&self) -> Result<fs::File> {
+        if self.status() != ContainerState::Paused {
+            return Err(anyhow!("device removal requires completed workload freeze"));
+        }
+        if !self.cgroup_manager.owned_frozen()? {
+            return Err(crate::live_block_device::DetachAdmission::FreezePending.into());
+        }
+        self.workload_dev
+            .as_ref()
+            .ok_or_else(|| anyhow!("workload device directory unavailable"))?
+            .try_clone()
+            .context("retain frozen workload device directory")
+    }
+
+    pub fn live_device_directory(&self, request_id: &str) -> Result<fs::File> {
+        if self.status() == ContainerState::Paused {
+            if !self.live_block_nodes.contains_active(request_id) {
+                return Err(anyhow!(
+                    "paused device verification requires original registration"
+                ));
+            }
+            return self.quiesced_device_directory();
+        }
+        if self.status() != ContainerState::Running {
+            return Err(anyhow!("live device operation requires running container"));
+        }
+        self.workload_dev
+            .as_ref()
+            .ok_or_else(|| anyhow!("workload device directory unavailable"))?
+            .try_clone()
+            .context("retain live device directory")
+    }
+
+    pub fn attach_live_block_device(
+        &mut self,
+        original: &fs::File,
+        request_id: &str,
+        request: &str,
+        link: &str,
+        major: u32,
+        minor: u32,
+    ) -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let current = self.live_device_directory(request_id)?;
+        let left = original.metadata()?;
+        let right = current.metadata()?;
+        if left.dev() != right.dev() || left.ino() != right.ino() {
+            return Err(anyhow!("container changed during device discovery"));
+        }
+        if self.status() == ContainerState::Paused {
+            self.live_block_nodes
+                .verify_existing(&current, request_id, request, link, major, minor)
+        } else {
+            self.live_block_nodes
+                .attach(&current, request_id, request, link, major, minor)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2362,64 +2459,5 @@ mod tests {
     fn test_linuxcontainer_do_init_child() {
         let ret = do_init_child(std::io::stdin().as_raw_fd());
         assert!(ret.is_err(), "Expecting Err, Got {:?}", ret);
-    }
-}
-
-impl LinuxContainer {
-    pub fn detach_live_block_device(&mut self, attach_id: &str, request_id: &str, phase: &str) -> Result<()> {
-        if !matches!(phase, "prepare" | "complete") { return Err(anyhow!("unsupported block detach phase")); }
-        // Read-only replay must succeed after the original operation resumed.
-        if self.live_block_nodes.detach_completed(attach_id, request_id)? { return Ok(()); }
-        let directory = self.quiesced_device_directory()?;
-        match phase {
-            "prepare" => self.live_block_nodes.prepare_detach(&directory, attach_id, request_id),
-            "complete" => self.live_block_nodes.complete_detach(attach_id, request_id),
-            _ => Err(anyhow!("unsupported block detach phase")),
-        }
-    }
-
-    /// A Paused status alone does not prove the kernel completed freezing.
-    /// Callers must hold the sandbox operation lock through device inspection.
-    pub fn quiesced_device_directory(&self) -> Result<fs::File> {
-        if self.status() != ContainerState::Paused {
-            return Err(anyhow!("device removal requires completed workload freeze"));
-        }
-        if !self.cgroup_manager.owned_frozen()? {
-            return Err(crate::live_block_device::DetachAdmission::FreezePending.into());
-        }
-        self.workload_dev.as_ref()
-            .ok_or_else(|| anyhow!("workload device directory unavailable"))?
-            .try_clone().context("retain frozen workload device directory")
-    }
-
-    pub fn live_device_directory(&self, request_id: &str) -> Result<fs::File> {
-        if self.status() == ContainerState::Paused {
-            if !self.live_block_nodes.contains_active(request_id) {
-                return Err(anyhow!("paused device verification requires original registration"));
-            }
-            return self.quiesced_device_directory();
-        }
-        if self.status() != ContainerState::Running {
-            return Err(anyhow!("live device operation requires running container"));
-        }
-        self.workload_dev.as_ref()
-            .ok_or_else(|| anyhow!("workload device directory unavailable"))?
-            .try_clone().context("retain live device directory")
-    }
-
-    pub fn attach_live_block_device(&mut self, original: &fs::File,
-        request_id: &str, request: &str, link: &str, major: u32, minor: u32) -> Result<()> {
-        use std::os::unix::fs::MetadataExt;
-        let current = self.live_device_directory(request_id)?;
-        let left = original.metadata()?;
-        let right = current.metadata()?;
-        if left.dev() != right.dev() || left.ino() != right.ino() {
-            return Err(anyhow!("container changed during device discovery"));
-        }
-        if self.status() == ContainerState::Paused {
-            self.live_block_nodes.verify_existing(&current, request_id, request, link, major, minor)
-        } else {
-            self.live_block_nodes.attach(&current, request_id, request, link, major, minor)
-        }
     }
 }

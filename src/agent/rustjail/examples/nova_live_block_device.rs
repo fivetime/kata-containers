@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 use rustjail::live_block_device::{create_block_node, pin_workload_dev, BlockDeviceNodes};
-use std::{ffi::CString, io::{BufRead, BufReader, Read, Write}, fs::{self, File}, os::unix::fs::{symlink, MetadataExt}, process::{Command, Stdio}};
+use std::{
+    ffi::CString,
+    fs::{self, File},
+    io::{BufRead, BufReader, Read, Write},
+    os::unix::fs::{symlink, MetadataExt},
+    process::{Command, Stdio},
+};
 
 fn main() {
     if let Some(root) = std::env::args().nth(1) {
@@ -14,19 +20,31 @@ fn main() {
         return;
     }
     assert_eq!(unsafe { libc::geteuid() }, 0);
-    assert_ne!(fs::read_link("/proc/self/ns/mnt").unwrap(),
-               fs::read_link("/proc/1/ns/mnt").unwrap());
+    assert_ne!(
+        fs::read_link("/proc/self/ns/mnt").unwrap(),
+        fs::read_link("/proc/1/ns/mnt").unwrap()
+    );
     let temp = tempfile::tempdir().unwrap();
     let mount = temp.path().join("tmpfs");
     fs::create_dir(&mount).unwrap();
-    assert!(Command::new("mount").args(["-t", "tmpfs", "-o", "size=1m,nodev", "tmpfs"])
-            .arg(&mount).status().unwrap().success());
+    assert!(Command::new("mount")
+        .args(["-t", "tmpfs", "-o", "size=1m,nodev", "tmpfs"])
+        .arg(&mount)
+        .status()
+        .unwrap()
+        .success());
     let dev = mount.join("dev");
     fs::create_dir(&dev).unwrap();
-    let mut child = Command::new(std::env::current_exe().unwrap()).arg(&mount)
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .arg(&mount)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
     let mut ready = String::new();
-    BufReader::new(child.stdout.take().unwrap()).read_line(&mut ready).unwrap();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut ready)
+        .unwrap();
     assert_eq!(ready, "READY\n");
     let directory = pin_workload_dev(child.id() as i32).unwrap();
     assert!(pin_workload_dev(-1).is_err());
@@ -35,7 +53,15 @@ fn main() {
     child.stdin.take().unwrap().write_all(b"x").unwrap();
     assert!(child.wait().unwrap().success());
     assert!(pin_workload_dev(child.id() as i32).is_err());
-    for name in ["", ".", "..", "../escape", "/dev/sdc", "nested/sdc", "bad\0name"] {
+    for name in [
+        "",
+        ".",
+        "..",
+        "../escape",
+        "/dev/sdc",
+        "nested/sdc",
+        "bad\0name",
+    ] {
         assert!(create_block_node(&directory, name, 240, 0).is_err());
     }
     assert_eq!(fs::read_dir(&dev).unwrap().count(), 0);
@@ -48,7 +74,10 @@ fn main() {
     assert_eq!(first.mode() & 0o077, 0);
     assert!(create_block_node(&directory, "sdc", 240, 17).is_err());
     assert!(create_block_node(&directory, "sdc", 240, 18).is_err());
-    assert_eq!(fs::symlink_metadata(dev.join("sdc")).unwrap().ino(), first.ino());
+    assert_eq!(
+        fs::symlink_metadata(dev.join("sdc")).unwrap().ino(),
+        first.ino()
+    );
     fs::write(dev.join("regular"), b"preserve").unwrap();
     symlink("regular", dev.join("link")).unwrap();
     fs::create_dir(dev.join("subdir")).unwrap();
@@ -56,22 +85,40 @@ fn main() {
         assert!(create_block_node(&directory, name, 240, 0).is_err());
     }
     assert_eq!(fs::read(dev.join("regular")).unwrap(), b"preserve");
-    assert_eq!(fs::read_link(dev.join("link")).unwrap().to_str(), Some("regular"));
+    assert_eq!(
+        fs::read_link(dev.join("link")).unwrap().to_str(),
+        Some("regular")
+    );
     probe_created(&directory, &dev);
     let regular = File::open(dev.join("regular")).unwrap();
     assert!(create_block_node(&regular, "invalid", 240, 0).is_err());
     drop(regular);
     let mut owned = BlockDeviceNodes::default();
-    owned.attach(&directory, "request1", "original", "sde", 240, 19).unwrap();
+    owned
+        .attach(&directory, "request1", "original", "sde", 240, 19)
+        .unwrap();
     let identity = fs::symlink_metadata(dev.join("sde")).unwrap().ino();
-    owned.attach(&directory, "request1", "original", "sde", 240, 19).unwrap();
-    assert_eq!(fs::symlink_metadata(dev.join("sde")).unwrap().ino(), identity);
-    assert!(owned.attach(&directory, "request1", "changed", "sde", 240, 19).is_err());
-    assert!(owned.attach(&directory, "request1", "original", "sde", 240, 20).is_err());
-    assert!(owned.attach(&directory, "request2", "original", "sde", 240, 19).is_err());
+    owned
+        .attach(&directory, "request1", "original", "sde", 240, 19)
+        .unwrap();
+    assert_eq!(
+        fs::symlink_metadata(dev.join("sde")).unwrap().ino(),
+        identity
+    );
+    assert!(owned
+        .attach(&directory, "request1", "changed", "sde", 240, 19)
+        .is_err());
+    assert!(owned
+        .attach(&directory, "request1", "original", "sde", 240, 20)
+        .is_err());
+    assert!(owned
+        .attach(&directory, "request2", "original", "sde", 240, 19)
+        .is_err());
     fs::remove_file(dev.join("sde")).unwrap();
     create_block_node(&directory, "sde", 240, 19).unwrap();
-    assert!(owned.attach(&directory, "request1", "original", "sde", 240, 19).is_err());
+    assert!(owned
+        .attach(&directory, "request1", "original", "sde", 240, 19)
+        .is_err());
     drop(owned);
     // Replacing the original directory pathname cannot redirect the operation.
     let retained = mount.join("retained");
@@ -81,7 +128,11 @@ fn main() {
     assert!(retained.join("sdd").exists());
     assert_eq!(fs::read_dir(&dev).unwrap().count(), 0);
     drop(directory);
-    assert!(Command::new("umount").arg(&mount).status().unwrap().success());
+    assert!(Command::new("umount")
+        .arg(&mount)
+        .status()
+        .unwrap()
+        .success());
     println!("PASS init-child root capture, handle after child exit, block node identity, conflicts, symlink/path refusal, directory replacement isolation; no device IO");
 }
 
@@ -98,30 +149,53 @@ fn probe_created(directory: &File, dev: &std::path::Path) {
     };
     let mut owned = capture(spec_value.clone()).unwrap();
     let signature = "verified-native-rpc".to_owned();
-    assert!(owned.verify_existing(directory, "unknown", &signature, "sdd", 240, 17).is_err());
+    assert!(owned
+        .verify_existing(directory, "unknown", &signature, "sdd", 240, 17)
+        .is_err());
     assert!(!dev.join("sdd").exists());
-    assert!(owned.verify_existing(directory, ID, &signature, "sdc", 240, 99).is_err());
-    owned.verify_existing(directory, ID, &signature, "sdc", 240, 17).unwrap();
-    assert!(owned.attach(directory, ID, "changed-rpc", "sdc", 240, 17).is_err());
+    assert!(owned
+        .verify_existing(directory, ID, &signature, "sdc", 240, 99)
+        .is_err());
+    owned
+        .verify_existing(directory, ID, &signature, "sdc", 240, 17)
+        .unwrap();
+    assert!(owned
+        .attach(directory, ID, "changed-rpc", "sdc", 240, 17)
+        .is_err());
     assert!(!owned.detach_completed(ID, "detach").unwrap());
     assert!(owned.detach_completed("unknown", "detach").is_err());
-    assert_eq!(fs::symlink_metadata(dev.join("sdc")).unwrap().rdev(), libc::makedev(240, 17));
+    assert_eq!(
+        fs::symlink_metadata(dev.join("sdc")).unwrap().rdev(),
+        libc::makedev(240, 17)
+    );
     for field in ["major", "minor"] {
         let mut bad = spec_value.clone();
         bad["linux"]["devices"][0][field] = serde_json::json!(999);
         assert!(capture(bad).is_err());
     }
     let mut duplicate = spec_value.clone();
-    duplicate["annotations"][KEY] = serde_json::json!(serde_json::to_string(&vec![entry.clone(), entry]).unwrap());
+    duplicate["annotations"][KEY] =
+        serde_json::json!(serde_json::to_string(&vec![entry.clone(), entry]).unwrap());
     assert!(capture(duplicate).is_err());
     let mut duplicate_device = spec_value.clone();
-    duplicate_device["linux"]["devices"].as_array_mut().unwrap()
+    duplicate_device["linux"]["devices"]
+        .as_array_mut()
+        .unwrap()
         .push(spec_value["linux"]["devices"][0].clone());
     assert!(capture(duplicate_device).is_err());
-    for destination in ["/dev/sda", "/dev/vda", "/dev/../sdc", "/dev/link", "/dev/regular", "/dev/sdz"] {
+    for destination in [
+        "/dev/sda",
+        "/dev/vda",
+        "/dev/../sdc",
+        "/dev/link",
+        "/dev/regular",
+        "/dev/sdz",
+    ] {
         let mut bad = spec_value.clone();
-        bad["annotations"][KEY] = serde_json::json!(serde_json::to_string(&vec![serde_json::json!(
-            {"request_id": ID, "destination": destination})]).unwrap());
+        bad["annotations"][KEY] =
+            serde_json::json!(serde_json::to_string(&vec![serde_json::json!(
+            {"request_id": ID, "destination": destination})])
+            .unwrap());
         bad["linux"]["devices"][0]["path"] = serde_json::json!(destination);
         assert!(capture(bad).is_err());
     }
@@ -132,8 +206,10 @@ fn probe_created(directory: &File, dev: &std::path::Path) {
     }
     for invalid in ["", "not-a-uuid", "10000000-0000-4000-0000-000000000001"] {
         let mut bad = spec_value.clone();
-        bad["annotations"][KEY] = serde_json::json!(serde_json::to_string(&vec![serde_json::json!(
-            {"request_id": invalid, "destination": "/dev/sdc"})]).unwrap());
+        bad["annotations"][KEY] =
+            serde_json::json!(serde_json::to_string(&vec![serde_json::json!(
+            {"request_id": invalid, "destination": "/dev/sdc"})])
+            .unwrap());
         assert!(capture(bad).is_err());
     }
     symlink("sdc", dev.join("sdg")).unwrap();
@@ -141,8 +217,10 @@ fn probe_created(directory: &File, dev: &std::path::Path) {
     for name in ["sdg", "sdh"] {
         let destination = format!("/dev/{name}");
         let mut bad = spec_value.clone();
-        bad["annotations"][KEY] = serde_json::json!(serde_json::to_string(&vec![serde_json::json!(
-            {"request_id": ID, "destination": destination})]).unwrap());
+        bad["annotations"][KEY] =
+            serde_json::json!(serde_json::to_string(&vec![serde_json::json!(
+            {"request_id": ID, "destination": destination})])
+            .unwrap());
         bad["linux"]["devices"][0]["path"] = serde_json::json!(destination);
         assert!(capture(bad).is_err());
     }
@@ -152,7 +230,10 @@ fn probe_created(directory: &File, dev: &std::path::Path) {
     assert!(capture(missing).is_err());
     let mut absent = spec_value.clone();
     absent["annotations"] = serde_json::json!({});
-    assert!(capture(absent).unwrap().detach_completed(ID, "detach").is_err());
+    assert!(capture(absent)
+        .unwrap()
+        .detach_completed(ID, "detach")
+        .is_err());
     let mut unknown = spec_value.clone();
     unknown["annotations"]["io.katacontainers.block-attachments.v2"] = serde_json::json!("[]");
     assert!(capture(unknown).is_err());
@@ -160,6 +241,8 @@ fn probe_created(directory: &File, dev: &std::path::Path) {
     // is recreated under the name. Registration does not authorize that new inode.
     fs::remove_file(dev.join("sdc")).unwrap();
     create_block_node(directory, "sdc", 240, 17).unwrap();
-    assert!(owned.attach(directory, ID, &signature, "sdc", 240, 17).is_err());
+    assert!(owned
+        .attach(directory, ID, &signature, "sdc", 240, 17)
+        .is_err());
     println!("PASS created-device capture: resolved identity, duplicates, protocol, missing/changed nodes and replaced inode refusal; no device IO");
 }

@@ -347,7 +347,7 @@ mod tests {
             b"frozen\n",
             b"\xff",
         ] {
-            assert!(parse_frozen(data).is_err(), "{data:?}");
+            assert!(parse_frozen(data).is_err(), "{:?}", data);
         }
     }
 
@@ -366,7 +366,7 @@ mod tests {
             b"populated\n",
             b"\xff",
         ] {
-            assert!(parse_empty(data).is_err(), "{data:?}");
+            assert!(parse_empty(data).is_err(), "{:?}", data);
         }
     }
 
@@ -386,7 +386,7 @@ mod tests {
             "/openstack/nova-12345678-1234-1234-ABCD-123456789abc",
             "/openstack/nova-12345678-1234-1234-abcd-123456789abc/child",
         ] {
-            assert!(instance_name(value).is_err(), "{value}");
+            assert!(instance_name(value).is_err(), "{}", value);
         }
     }
 
