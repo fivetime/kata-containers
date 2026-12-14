@@ -25,6 +25,7 @@ use oci_spec::runtime as oci;
 use resource::ResourceManager;
 use runtime_spec as spec;
 use tokio::sync::{OnceCell, RwLock};
+use tokio_util::sync::CancellationToken;
 use tracing::instrument;
 
 use kata_sys_util::{hooks::HookStates, netns::NetnsGuard};
@@ -43,6 +44,7 @@ pub struct VirtContainerManager {
     hypervisor: Arc<dyn Hypervisor>,
     vmm_master_tid: OnceCell<u32>,
     oom_notifier: Arc<CrioOomNotifier>,
+    guest_overdue: CancellationToken,
 }
 
 impl std::fmt::Debug for VirtContainerManager {
@@ -69,6 +71,7 @@ impl VirtContainerManager {
         hypervisor: Arc<dyn Hypervisor>,
         resource_manager: Arc<ResourceManager>,
         oom_notifier: Arc<CrioOomNotifier>,
+        guest_overdue: CancellationToken,
     ) -> Self {
         Self {
             sid: sid.to_string(),
@@ -79,6 +82,7 @@ impl VirtContainerManager {
             hypervisor,
             vmm_master_tid: OnceCell::new(),
             oom_notifier,
+            guest_overdue,
         }
     }
 
@@ -103,6 +107,7 @@ impl ContainerManager for VirtContainerManager {
             self.agent.clone(),
             self.resource_manager.clone(),
             self.hypervisor.get_passfd_listener_addr().await.ok(),
+            self.guest_overdue.clone(),
         )
         .await
         .context("new container")?;

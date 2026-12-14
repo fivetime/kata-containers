@@ -206,6 +206,7 @@ impl RuntimeHandler for VirtContainer {
             hypervisor,
             resource_manager,
             sandbox.oom_notifier(),
+            sandbox.guest_overdue(),
         );
         Ok(RuntimeInstance {
             sandbox: Arc::new(sandbox),

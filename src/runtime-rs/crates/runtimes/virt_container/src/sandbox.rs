@@ -202,6 +202,8 @@ pub struct VirtSandbox {
     factory: Option<Factory>,
     cancel_token: CancellationToken,
     oom_notifier: Arc<CrioOomNotifier>,
+    /// Cancelled when the guest does not release a container in time.
+    guest_overdue: CancellationToken,
     // Held for the whole teardown, so a second caller waits instead of racing.
     stopping: Arc<Mutex<()>>,
     // One network rescan at a time: every container start triggers one, and
@@ -470,6 +472,7 @@ impl VirtSandbox {
             factory: Some(factory),
             cancel_token,
             oom_notifier: Arc::new(CrioOomNotifier::default()),
+            guest_overdue: CancellationToken::new(),
             stopping: Arc::new(Mutex::new(())),
             rescan_lock: Arc::new(Mutex::new(())),
             cleanup_steps: Arc::new(Mutex::new(CleanupSteps::default())),
@@ -490,6 +493,12 @@ impl VirtSandbox {
     /// for word of one.
     pub fn oom_notifier(&self) -> Arc<CrioOomNotifier> {
         self.oom_notifier.clone()
+    }
+
+    /// Only the container manager knows how long the guest takes to release a
+    /// container, but stopping the VM is for the sandbox.
+    pub fn guest_overdue(&self) -> CancellationToken {
+        self.guest_overdue.clone()
     }
 
     pub fn get_agent(&self) -> Arc<dyn Agent> {
@@ -1261,16 +1270,33 @@ impl VirtSandbox {
         let sandbox = self.clone();
         self.monitor
             .start(&self.sid, self.agent.clone(), move || async move {
-                // Report the failure now: the stop waits for the VMM to exit,
-                // which a VMM stuck in uninterruptible sleep can hold back.
-                sandbox
-                    .record_stop(UNKNOWN_EXIT_STATUS as u32, SystemTime::now(), false)
-                    .await;
-                if let Err(e) = sandbox.stop().await {
-                    error!(sl!(), "failed to stop sandbox: {:?}", e);
-                }
+                sandbox.stop_failed().await;
                 sandbox.vmm_exit_confirmed.is_cancelled()
             });
+
+        // The agent keeps the sandbox locked while it releases a container. So
+        // no other can be stopped either, and who stops the pod would wait for
+        // as long as the guest takes.
+        let sandbox = self.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = sandbox.cancel_token.cancelled() => {}
+                _ = sandbox.guest_overdue.cancelled() => {
+                    warn!(sl!(), "stopping the VM of sandbox {}, which does not release a container", sandbox.sid);
+                    sandbox.stop_failed().await;
+                }
+            }
+        });
+    }
+
+    async fn stop_failed(&self) {
+        // Report the failure now: the stop waits for the VMM to exit,
+        // which a VMM stuck in uninterruptible sleep can hold back.
+        self.record_stop(UNKNOWN_EXIT_STATUS as u32, SystemTime::now(), false)
+            .await;
+        if let Err(e) = self.stop().await {
+            error!(sl!(), "failed to stop sandbox: {:?}", e);
+        }
     }
 
     fn spawn_oom_watcher(&self) {
@@ -2895,6 +2921,7 @@ impl Persist for VirtSandbox {
             // A restored sandbox is handed back its containers by the shim, so
             // this starts out empty and fills up as they are created again.
             oom_notifier: Arc::new(CrioOomNotifier::default()),
+            guest_overdue: CancellationToken::new(),
             stopping: Arc::new(Mutex::new(())),
             rescan_lock: Arc::new(Mutex::new(())),
             cleanup_steps: Arc::new(Mutex::new(CleanupSteps::default())),

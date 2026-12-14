@@ -16,6 +16,7 @@ use common::types::{
 };
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{watch, RwLock};
+use tokio_util::sync::CancellationToken;
 
 use super::container::Container;
 use super::io::{BinaryLogger, ContainerIo, PassfdIo, ShimIo};
@@ -539,11 +540,14 @@ async fn release_guest(
         return;
     }
     let cid = &process.container_id.container_id;
-    match containers.read().await.get(cid) {
-        Some(c) => c.copy_termination_log().await,
+    let overdue = match containers.read().await.get(cid) {
+        Some(c) => {
+            c.copy_termination_log().await;
+            c.guest_overdue.clone()
+        }
         None => return,
-    }
-    if remove_from_guest(agent.as_ref(), cid, logger, GUEST_REMOVAL_LIMIT).await {
+    };
+    if remove_from_guest(agent.as_ref(), cid, logger, GUEST_REMOVAL_LIMIT, &overdue).await {
         if let Some(c) = containers.read().await.get(cid) {
             c.set_removed_from_agent().await;
         }
@@ -552,11 +556,13 @@ async fn release_guest(
 
 /// Ask until the guest has removed the container; each request has a deadline
 /// of its own. An agent that does not answer at all is for the health check.
+/// When the limit is over `overdue` has the VM stopped.
 pub(super) async fn remove_from_guest(
     agent: &dyn Agent,
     cid: &str,
     logger: &slog::Logger,
     limit: Duration,
+    overdue: &CancellationToken,
 ) -> bool {
     let start = Instant::now();
     loop {
@@ -574,6 +580,7 @@ pub(super) async fn remove_from_guest(
                     logger,
                     "the guest did not release the container within {limit:?}, data may be lost"
                 );
+                overdue.cancel();
                 return false;
             }
             Err(_) => warn!(

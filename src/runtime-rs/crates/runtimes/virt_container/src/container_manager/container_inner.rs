@@ -475,6 +475,7 @@ mod tests {
     use hypervisor::qemu::Qemu;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
+    use tokio_util::sync::CancellationToken;
 
     #[derive(Default)]
     struct FakeAgent {
@@ -916,7 +917,13 @@ mod tests {
                 ..Default::default()
             };
             let limit = Duration::from_secs(limit);
-            assert_eq!(remove_from_guest(&agent, CID, &sl!(), limit).await, removed);
+            let overdue = CancellationToken::new();
+            assert_eq!(
+                remove_from_guest(&agent, CID, &sl!(), limit, &overdue).await,
+                removed
+            );
+            // An agent that is gone needs no one to stop the VM.
+            assert_eq!(overdue.is_cancelled(), limit.is_zero());
             assert_eq!(agent.removed.load(Ordering::SeqCst), requests);
         }
     }

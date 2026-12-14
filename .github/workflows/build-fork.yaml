@@ -106,7 +106,7 @@ jobs:
               cargo fmt -- --check
               cargo clippy --features seccomp --all-targets -- -D warnings
               cargo test --features seccomp --bin kata-agent -- \
-                storage remove_container grow set_ownership test_is_signal test_sigset test_parse_sigtimedwait
+                storage remove_container slow_ grow set_ownership test_is_signal test_sigset test_parse_sigtimedwait
               cargo test -p rustjail --lib -- test_memswap_limit_value console::tests'
 
       - name: Build

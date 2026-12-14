@@ -2417,7 +2417,15 @@ async fn remove_container_resources(sandbox: &mut Sandbox, cid: &str) -> Result<
     }
 
     sandbox.container_mounts.remove(cid);
-    sandbox.containers.remove(cid);
+    if let Some(container) = sandbox.containers.remove(cid) {
+        // It holds the container's mount namespace open, and with it the mounts
+        // there: a volume is written back when that is closed, not when its
+        // storage is unmounted above. On a worker that would keep the agent of a
+        // guest with one CPU from answering anything, health checks too.
+        tokio::task::spawn_blocking(move || drop(container))
+            .await
+            .context("release the container")?;
+    }
     // Remove any host -> guest mappings for this container
     sandbox.pcimap.remove(cid);
     Ok(())
@@ -3242,6 +3250,38 @@ mod tests {
         // The next one is not answered before the storage is released.
         remove().await.unwrap();
         assert!(released.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    // Takes as long to be dropped as a container takes to release a mount
+    // namespace with something to be written back.
+    struct SlowToDrop;
+
+    impl rustjail::cgroups::Manager for SlowToDrop {
+        fn name(&self) -> &str {
+            "slow"
+        }
+    }
+
+    impl Drop for SlowToDrop {
+        fn drop(&mut self) {
+            std::thread::sleep(std::time::Duration::from_millis(600));
+        }
+    }
+
+    // One worker, as in a guest with one CPU.
+    #[tokio::test]
+    async fn a_container_slow_to_drop_blocks_no_request() {
+        skip_if_not_root!();
+        let logger = slog::Logger::root(slog::Discard, o!());
+        let mut sandbox = Sandbox::new(&logger).unwrap();
+        let (mut container, _root) = create_linuxcontainer();
+        container.cgroup_manager = Arc::new(SlowToDrop);
+        sandbox.containers.insert("slow".to_string(), container);
+
+        let deadline = std::time::Duration::from_millis(100);
+        let removal = remove_container_resources(&mut sandbox, "slow");
+        assert!(tokio::time::timeout(deadline, removal).await.is_err());
+        assert!(!sandbox.containers.contains_key("slow"));
     }
 
     #[tokio::test]

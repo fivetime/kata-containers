@@ -31,6 +31,7 @@ use resource::{
     cdi_devices::container_device::annotate_container_devices, ResourceManager, ResourceUpdateOp,
 };
 use tokio::sync::RwLock;
+use tokio_util::sync::CancellationToken;
 
 use super::{
     process::{Process, ProcessWatcher, StateReader},
@@ -59,6 +60,8 @@ pub struct Container {
     logger: slog::Logger,
     pub(crate) passfd_listener_addr: Option<(String, u32)>,
     termination_log_copied: AtomicBool,
+    /// For the sandbox to stop the VM.
+    pub(super) guest_overdue: CancellationToken,
 }
 
 fn process_uses_passfd_io(inner: &ContainerInner, process: &ContainerProcess) -> Result<bool> {
@@ -82,6 +85,7 @@ impl Container {
         agent: Arc<dyn Agent>,
         resource_manager: Arc<ResourceManager>,
         passfd_listener_addr: Option<(String, u32)>,
+        guest_overdue: CancellationToken,
     ) -> Result<Self> {
         let container_id = ContainerID::new(&config.container_id).context("new container id")?;
         let logger = sl!().new(o!("container_id" => config.container_id.clone()));
@@ -117,6 +121,7 @@ impl Container {
             logger,
             passfd_listener_addr,
             termination_log_copied: AtomicBool::new(false),
+            guest_overdue,
         })
     }
 
