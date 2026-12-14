@@ -5,7 +5,7 @@
 
 use libc::pid_t;
 use std::fs::File;
-use std::os::unix::io::{IntoRawFd, RawFd};
+use std::os::unix::io::{IntoRawFd, OwnedFd, RawFd};
 use tokio::sync::mpsc::Sender;
 use tokio_vsock::VsockStream;
 
@@ -85,6 +85,8 @@ pub struct Process {
     pub exit_rx: Option<tokio::sync::watch::Receiver<bool>>,
     pub extra_files: Vec<File>,
     pub term_master: Option<RawFd>,
+    // The other end, kept open while the init runs: see console::open_slave().
+    pub term_slave: Option<OwnedFd>,
     pub tty: bool,
     pub parent_stdin: Option<RawFd>,
     pub parent_stdout: Option<RawFd>,
@@ -150,6 +152,7 @@ impl Process {
             extra_files: Vec::new(),
             tty: ocip.terminal().unwrap_or_default(),
             term_master: None,
+            term_slave: None,
             parent_stdin: None,
             parent_stdout: None,
             parent_stderr: None,
@@ -205,6 +208,7 @@ impl Process {
     }
 
     pub fn cleanup_process_stream(&mut self) {
+        self.term_slave = None;
         if let Some(proc_io) = self.proc_io.take() {
             drop(proc_io);
 

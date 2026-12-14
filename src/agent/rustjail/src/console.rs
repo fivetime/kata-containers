@@ -111,6 +111,27 @@ pub fn receive_container_pty(channel: OwnedFd) -> Result<Option<OwnedFd>> {
     Ok(master)
 }
 
+/// Another descriptor of the process's end of the pty.
+///
+/// When none is open, reading the master fails with EIO, which ends the output
+/// of the process for good. An init like systemd does close its stdio, and
+/// opens /dev/console only to write to it. So the agent keeps one of these for
+/// as long as the init runs.
+pub fn open_slave(master: &OwnedFd) -> Result<OwnedFd> {
+    // By the master, not by the path, so that it is the other end of this
+    // pty whatever is mounted over it.
+    let slave = Errno::result(unsafe {
+        libc::ioctl(
+            master.as_raw_fd(),
+            libc::TIOCGPTPEER as _,
+            libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+        )
+    })
+    .context("open the other end of the pty")?;
+
+    Ok(unsafe { OwnedFd::from_raw_fd(slave) })
+}
+
 fn send_fd(channel: &OwnedFd, fd: &OwnedFd) -> Result<()> {
     let fds = [fd.as_raw_fd()];
     socket::sendmsg::<()>(
@@ -143,17 +164,7 @@ fn open_container_pty(devpts: &Path) -> Result<ContainerPty> {
     Errno::result(unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCGPTN as _, &mut number) })
         .context("get the number of the pty")?;
 
-    // By the master, not by the path, so that it is the other end of this
-    // pty whatever is mounted over it.
-    let slave = Errno::result(unsafe {
-        libc::ioctl(
-            master.as_raw_fd(),
-            libc::TIOCGPTPEER as _,
-            libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
-        )
-    })
-    .context("open the other end of the pty")?;
-    let slave = unsafe { OwnedFd::from_raw_fd(slave) };
+    let slave = open_slave(&master)?;
 
     Ok(ContainerPty {
         master,
@@ -249,6 +260,47 @@ mod tests {
         let mut got = [0u8; 5];
         File::from(pty.master).read_exact(&mut got).unwrap();
         assert_eq!(&got, b"hello");
+    }
+
+    #[test]
+    fn test_output_outlives_the_stdio_of_init() {
+        skip_if_not_root!();
+
+        let dir = tempdir().unwrap();
+        mount_devpts(dir.path());
+        defer!(umount2(dir.path(), MntFlags::MNT_DETACH).unwrap());
+
+        let pty = open_container_pty(dir.path()).unwrap();
+        let path = dir.path().join(pty.number.to_string());
+        let held = open_slave(&pty.master).unwrap();
+        // So that a failure is an error, not a test that hangs.
+        fcntl::fcntl(&pty.master, fcntl::FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).unwrap();
+        let mut master = File::from(pty.master);
+        let mut got = [0u8; 5];
+
+        // Init closes what it has, and opens the terminal to write to it.
+        drop(pty.slave);
+        let error = master.read(&mut got).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EAGAIN));
+        fs::write(&path, b"hello").unwrap();
+        master.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"hello");
+
+        // A getty hangs it up first, which is for all that have it open.
+        let getty = File::options().read(true).write(true).open(&path).unwrap();
+        Errno::result(unsafe { libc::ioctl(getty.as_raw_fd(), libc::TIOCVHANGUP as _) }).unwrap();
+        drop(getty);
+        fs::write(&path, b"login").unwrap();
+        master.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"login");
+
+        // Once init has exited the output ends, after what is left of it.
+        fs::write(&path, b"bye..").unwrap();
+        drop(held);
+        master.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"bye..");
+        let error = master.read(&mut got).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EIO));
     }
 
     #[test]

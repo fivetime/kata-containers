@@ -1246,6 +1246,12 @@ impl BaseContainer for LinuxContainer {
                     return Err(e);
                 }
             };
+            if p.init {
+                match console::open_slave(&master) {
+                    Ok(slave) => p.term_slave = Some(slave),
+                    Err(e) => warn!(logger, "cannot keep the terminal open: {:?}", e),
+                }
+            }
             p.term_master = Some(master.into_raw_fd());
             copy_terminal_io(&logger, &mut p);
         }

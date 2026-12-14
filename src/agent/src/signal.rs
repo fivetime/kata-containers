@@ -87,6 +87,9 @@ async fn handle_sigchild(logger: Logger, sandbox: Arc<Mutex<Sandbox>>) -> Result
                 }
             };
 
+            // Or the output of its terminal would never end.
+            p.term_slave = None;
+
             // In passfd io mode, we need to wait for the copy task end.
             if let Some(proc_io) = &mut p.proc_io {
                 proc_io.wg_output.wait().await;
