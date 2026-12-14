@@ -4,8 +4,10 @@
 //
 
 use std::fs;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::path::Path;
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -44,6 +46,88 @@ const MOUNT_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 /// is gone cannot take it, and must not hold up the end of the pod.
 const UNMOUNT_TIMEOUT: Duration = Duration::from_secs(4);
 
+/// Does the TLS handshakes the kernel asks for, for `xprtsec=` mounts.
+const TLS_CLIENT: &str = "/usr/sbin/tlshd";
+
+/// Where the client certificate of the sandbox is kept: in the guest's
+/// memory, and in no container.
+const TLS_DIR: &str = "/run/kata-containers/storage-tls";
+
+/// In `Storage.driver_options`, each followed by `=` and a PEM.
+const TLS_CA: &str = "tls.ca";
+const TLS_CERT: &str = "tls.cert";
+const TLS_KEY: &str = "tls.key";
+
+/// The certificate the guest is to present to the servers of its exports.
+struct TlsIdentity {
+    ca: String,
+    cert: String,
+    key: String,
+}
+
+impl TlsIdentity {
+    /// None if the options name no certificate.
+    fn from_options(options: &[String]) -> Result<Option<Self>> {
+        let get = |name: &str| {
+            options
+                .iter()
+                .find_map(|option| option.strip_prefix(name)?.strip_prefix('='))
+                .map(str::to_string)
+        };
+        match (get(TLS_CA), get(TLS_CERT), get(TLS_KEY)) {
+            (None, None, None) => Ok(None),
+            (Some(ca), Some(cert), Some(key)) => Ok(Some(Self { ca, cert, key })),
+            _ => Err(anyhow!(
+                "a TLS client needs all of {TLS_CA}, {TLS_CERT} and {TLS_KEY}"
+            )),
+        }
+    }
+
+    /// Start the handshake daemon in the network namespace of the caller,
+    /// which is where the kernel asks for the handshakes of its mounts.
+    fn start(&self, dir: &Path) -> Result<Child> {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .context("make the directory of the TLS client")?;
+        let put = |name: &str, content: &str| -> Result<PathBuf> {
+            let path = dir.join(name);
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&path)?;
+            file.write_all(content.as_bytes())?;
+            Ok(path)
+        };
+        let ca = put("ca.pem", &self.ca)?;
+        let cert = put("cert.pem", &self.cert)?;
+        let key = put("key.pem", &self.key)?;
+        let config = put(
+            "tlshd.conf",
+            &format!(
+                "[debug]\nloglevel=0\ntls=0\nnl=0\n\
+                 [authenticate.client]\nx509.truststore={}\n\
+                 x509.certificate={}\nx509.private_key={}\n",
+                ca.display(),
+                cert.display(),
+                key.display()
+            ),
+        )?;
+        Command::new(TLS_CLIENT)
+            .arg("-s")
+            .arg("-c")
+            .arg(config)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .with_context(|| format!("start {TLS_CLIENT}"))
+    }
+}
+
 /// Mounts an NFS export over the storage network of the sandbox.
 #[derive(Debug)]
 pub struct NfsHandler {}
@@ -55,12 +139,15 @@ impl StorageHandler for NfsHandler {
         &[DRIVER_NFS_TYPE]
     }
 
-    #[instrument]
+    // Not the storage: its options may hold a private key.
+    #[instrument(skip(storage))]
     async fn create_device(
         &self,
-        storage: Storage,
+        mut storage: Storage,
         ctx: &mut StorageContext,
     ) -> Result<Arc<dyn StorageDevice>> {
+        let identity = TlsIdentity::from_options(&storage.driver_options)?;
+        storage.driver_options.clear();
         let (netns, deadline, client_id) = {
             let mut sandbox = ctx.sandbox.lock().await;
             let client_id = sandbox.id.clone();
@@ -68,6 +155,14 @@ impl StorageHandler for NfsHandler {
                 .storage_network
                 .as_mut()
                 .ok_or_else(|| anyhow!("no storage network to mount an NFS export over"))?;
+            if let (Some(identity), None) = (identity, network.tls_client.as_ref()) {
+                // The mounts wait for it: they are retried while refused.
+                let client =
+                    run_in_netns(network.netns()?, move || identity.start(Path::new(TLS_DIR)))
+                        .await
+                        .context("could not start the TLS client")?;
+                network.tls_client = Some(client);
+            }
             (
                 network.netns()?,
                 network.mount_deadline(MOUNT_TIMEOUT),
@@ -151,6 +246,7 @@ fn apply_fs_group(path: &Path, gid: u32) -> Result<()> {
 pub async fn unmount_exports(logger: &Logger, network: &mut StorageNetwork) {
     let mounts = std::mem::take(&mut network.mounts);
     if mounts.is_empty() {
+        network.stop_tls_client();
         return;
     }
     let netns = match network.netns() {
@@ -174,6 +270,7 @@ pub async fn unmount_exports(logger: &Logger, network: &mut StorageNetwork) {
         Ok(Err(err)) => warn!(logger, "could not unmount NFS exports: {err:#}"),
         Err(_) => warn!(logger, "gave up unmounting NFS exports"),
     }
+    network.stop_tls_client();
 }
 
 #[cfg(test)]
@@ -212,6 +309,48 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("no storage network"), "{}", err);
         assert!(!mount_point.exists());
+    }
+
+    #[test]
+    fn test_tls_identity_from_options() {
+        let options = |names: &[&str]| -> Vec<String> {
+            names
+                .iter()
+                .map(|name| format!("{name}=PEM of {name}"))
+                .collect()
+        };
+        assert!(TlsIdentity::from_options(&[]).unwrap().is_none());
+        assert!(TlsIdentity::from_options(&["other=1".to_string()])
+            .unwrap()
+            .is_none());
+        let identity = TlsIdentity::from_options(&options(&[TLS_KEY, TLS_CA, TLS_CERT]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(identity.ca, "PEM of tls.ca");
+        assert_eq!(identity.cert, "PEM of tls.cert");
+        assert_eq!(identity.key, "PEM of tls.key");
+        // A certificate without its key is a mistake, not plain NFS.
+        assert!(TlsIdentity::from_options(&options(&[TLS_CA, TLS_CERT])).is_err());
+    }
+
+    #[test]
+    fn test_tls_identity_files_are_private() {
+        let dir = tempdir().unwrap();
+        let identity = TlsIdentity {
+            ca: "CA".to_string(),
+            cert: "CERT".to_string(),
+            key: "KEY".to_string(),
+        };
+        let home = dir.path().join("tls");
+        // No such program here: the files are written before it is started.
+        let _ = identity.start(&home).map(|mut child| child.kill());
+        assert_eq!(fs::metadata(&home).unwrap().mode() & 0o777, 0o700);
+        let key = home.join("key.pem");
+        assert_eq!(fs::read_to_string(&key).unwrap(), "KEY");
+        assert_eq!(fs::metadata(&key).unwrap().mode() & 0o777, 0o600);
+        let config = fs::read_to_string(home.join("tlshd.conf")).unwrap();
+        assert!(config.contains(&format!("x509.private_key={}", key.display())));
+        assert!(config.contains("[authenticate.client]"));
     }
 
     #[test]

@@ -30,6 +30,14 @@ pub struct StorageNetwork {
     /// Where the filesystems reached through it are mounted.
     pub mounts: Vec<String>,
     mount_deadline: Option<Instant>,
+    /// Does the TLS handshakes of the mounts, as the client it was given.
+    pub tls_client: Option<std::process::Child>,
+}
+
+impl Drop for StorageNetwork {
+    fn drop(&mut self) {
+        self.stop_tls_client();
+    }
 }
 
 pub fn is_storage_interface(name: &str) -> bool {
@@ -59,6 +67,7 @@ impl StorageNetwork {
                 rtnl,
                 mounts: vec![],
                 mount_deadline: None,
+                tls_client: None,
             })
         })
         .await?;
@@ -83,6 +92,13 @@ impl StorageNetwork {
         *self
             .mount_deadline
             .get_or_insert_with(|| Instant::now() + limit)
+    }
+
+    pub fn stop_tls_client(&mut self) {
+        if let Some(mut client) = self.tls_client.take() {
+            let _ = client.kill();
+            let _ = client.wait();
+        }
     }
 
     pub fn netns(&self) -> Result<File> {
