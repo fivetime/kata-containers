@@ -1232,7 +1232,11 @@ impl VirtSandbox {
                         }
                         state.sending = false;
                         drop(state);
-                        self.monitor.resume();
+                        // Nor is its VM checked: it is stopped, and a failed
+                        // check would end what the operator may need.
+                        if !progress.undecided {
+                            self.monitor.resume();
+                        }
                     }
                     if let Err(err) = crate::live_migration::write_json(&path, &progress) {
                         warn!(sl!(), "write the migration's status: {:?}", err);

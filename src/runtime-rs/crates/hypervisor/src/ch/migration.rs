@@ -3,16 +3,20 @@
 
 //! Nova Kata (ADR-052): live migration under Cloud Hypervisor.
 //!
-//! Cloud Hypervisor sends or receives a VM over one connection, through an
-//! API call that answers when the transfer ends, and knows no progress and
-//! no cancel. The VMM runs in the sandbox's network namespace, which has
+//! Cloud Hypervisor sends or receives a VM over one connection. The API call
+//! to receive answers when the transfer ends, the one to send when it has
+//! begun; neither tells the progress. The VMM runs in the sandbox's network namespace, which has
 //! no route to the migration network, and takes `unix:` URLs: the shim,
 //! in the host's namespace, connects (source) or accepts (destination) the
 //! TCP side and bridges it to a unix socket of the sandbox, which the VMM
 //! connects to or listens on. The bridge reads the protocol's frames as
 //! they pass: the destination's acknowledgement of `Complete` says that it
-//! holds the VM, whatever the API answers after that. A cancel drops the
-//! bridge; the VMM reads a failed transfer and resumes its VM.
+//! holds the VM. A cancel drops the bridge; the VMM reads a failed transfer
+//! and gives its VM back.
+//!
+//! One writer: once `Complete` has passed the destination may run the VM, so
+//! a cancel comes too late, and without an answer nobody here can tell. The
+//! VMM then keeps its VM paused, and the end is told as undecided.
 
 use std::num::NonZeroU64;
 use std::path::PathBuf;
@@ -21,14 +25,14 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use ch_config::ch_api::{
-    cloud_hypervisor_vm_info_on, cloud_hypervisor_vm_pause_on,
-    cloud_hypervisor_vm_receive_migration_on, cloud_hypervisor_vm_send_migration_on,
-    VmReceiveMigrationData, VmSendMigrationData,
+    cloud_hypervisor_vm_cancel_migration_on, cloud_hypervisor_vm_info_on,
+    cloud_hypervisor_vm_receive_migration_on, cloud_hypervisor_vm_resume_on,
+    cloud_hypervisor_vm_send_migration_on, VmReceiveMigrationData, VmSendMigrationData,
 };
 use ch_config::State;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, UnixListener, UnixStream};
-use tokio::task::JoinHandle;
+use tokio::task::{AbortHandle, JoinHandle};
 
 use super::inner::CloudHypervisorInner;
 use super::utils::{get_api_socket_path, get_vmm_socket_dir};
@@ -38,8 +42,12 @@ use crate::VmmState;
 
 /// The protocol's frames (cloud-hypervisor vm-migration/src/protocol.rs):
 /// a 16-byte header, `command` or `status` as a u16, then the payload's
-/// length as a u64 at offset 8; the payload follows.
+/// length as a u64 at offset 8; the payload follows. That of `Memory` is a
+/// table of ranges, each an address and a length as u64; what is in them
+/// follows the table, and the length in the header does not count it.
 const HEADER: usize = 16;
+const RANGE: usize = 16;
+const COMMAND_MEMORY: u16 = 4;
 const COMMAND_COMPLETE: u16 = 5;
 /// The same for a VM that was paused when it was sent.
 const COMMAND_COMPLETE_PAUSED: u16 = 8;
@@ -55,6 +63,9 @@ const TRANSFER_TIMEOUT_S: NonZeroU64 = NonZeroU64::new(7 * 24 * 3600).unwrap();
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const ACCEPT_TIMEOUT: Duration = Duration::from_secs(600);
 const VMM_LISTEN_TIMEOUT: Duration = Duration::from_secs(10);
+const VMM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the VMM may take to give its VM back after a failed transfer.
+const VMM_SETTLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub(crate) fn socket_path(id: &str, name: &str) -> PathBuf {
     PathBuf::from(get_vmm_socket_dir(id)).join(name)
@@ -70,6 +81,11 @@ pub(crate) struct TransferState {
     last_command: u16,
     /// The destination answered `Complete` with Ok: it holds the VM.
     pub complete_acknowledged: bool,
+    /// `Complete` was passed on, and no answer came: the destination may
+    /// hold the VM.
+    complete_unanswered: bool,
+    /// Told as such: see MigrationProgress.
+    undecided: bool,
     pub bytes: u64,
 }
 
@@ -88,6 +104,7 @@ pub(crate) fn progress(transfer: &Transfer) -> MigrationProgress {
         status: state.status.clone(),
         transferred: state.bytes,
         error: state.error.clone(),
+        undecided: state.undecided,
         ..Default::default()
     }
 }
@@ -104,12 +121,19 @@ fn set_status(transfer: &Transfer, status: &str, error: String) {
 /// The frames of one direction, read as the bytes pass.
 #[derive(Default)]
 struct Frames {
-    header: Vec<u8>,
+    /// The part of a header or range that was read.
+    partial: Vec<u8>,
+    /// What is left of a table of ranges.
+    table_left: u64,
+    /// What the ranges read so far have in them.
+    contents: u64,
     payload_left: u64,
 }
 
 impl Frames {
-    fn feed(&mut self, mut data: &[u8], requests: bool, transfer: &Transfer) {
+    /// Fails when the data must not be passed on: a cancel came before the
+    /// `Complete` in it.
+    fn feed(&mut self, mut data: &[u8], requests: bool, transfer: &Transfer) -> Result<()> {
         while !data.is_empty() {
             if self.payload_left > 0 {
                 let skip = (data.len() as u64).min(self.payload_left) as usize;
@@ -117,26 +141,47 @@ impl Frames {
                 data = &data[skip..];
                 continue;
             }
-            let take = (HEADER - self.header.len()).min(data.len());
-            self.header.extend_from_slice(&data[..take]);
+            // A header, or a range of the table: both are 16 bytes.
+            let take = (HEADER - self.partial.len()).min(data.len());
+            self.partial.extend_from_slice(&data[..take]);
             data = &data[take..];
-            if self.header.len() < HEADER {
-                return;
+            if self.partial.len() < HEADER {
+                return Ok(());
             }
-            let word = u16::from_le_bytes([self.header[0], self.header[1]]);
+            let word = u16::from_le_bytes([self.partial[0], self.partial[1]]);
             let mut length = [0u8; 8];
-            length.copy_from_slice(&self.header[8..16]);
-            self.payload_left = u64::from_le_bytes(length);
-            self.header.clear();
+            length.copy_from_slice(&self.partial[8..16]);
+            let length = u64::from_le_bytes(length);
+            self.partial.clear();
+            if self.table_left > 0 {
+                self.table_left = self.table_left.saturating_sub(RANGE as u64);
+                self.contents = self.contents.saturating_add(length);
+                if self.table_left == 0 {
+                    self.payload_left = std::mem::take(&mut self.contents);
+                }
+                continue;
+            }
+            if requests && word == COMMAND_MEMORY {
+                self.table_left = length;
+            } else {
+                self.payload_left = length;
+            }
             let mut state = transfer.lock().unwrap_or_else(|e| e.into_inner());
+            let completes = |word| [COMMAND_COMPLETE, COMMAND_COMPLETE_PAUSED].contains(&word);
             if requests {
+                if completes(word) {
+                    if state.cancel_requested {
+                        return Err(anyhow!("the migration was cancelled"));
+                    }
+                    state.complete_unanswered = true;
+                }
                 state.last_command = word;
-            } else if word == STATUS_OK
-                && [COMMAND_COMPLETE, COMMAND_COMPLETE_PAUSED].contains(&state.last_command)
-            {
-                state.complete_acknowledged = true;
+            } else if completes(state.last_command) {
+                state.complete_unanswered = false;
+                state.complete_acknowledged = word == STATUS_OK;
             }
         }
+        Ok(())
     }
 }
 
@@ -164,7 +209,7 @@ where
             let _ = to.shutdown().await;
             return Ok(());
         }
-        frames.feed(&buffer[..n], requests, &transfer);
+        frames.feed(&buffer[..n], requests, &transfer)?;
         if requests {
             let mut state = transfer.lock().unwrap_or_else(|e| e.into_inner());
             state.bytes += n as u64;
@@ -184,7 +229,7 @@ where
     }
 }
 
-/// Copy both ways until either side ends. On the source the requests come
+/// Copy both ways until the transfer ends. On the source the requests come
 /// from the VMM's unix connection; on the destination from the TCP peer,
 /// which TLS may wrap (migration_tls: Cloud Hypervisor has none of its own,
 /// the shim ends it).
@@ -194,28 +239,116 @@ where
 {
     let (tcp_read, tcp_write) = tokio::io::split(tcp);
     let (unix_read, unix_write) = unix.into_split();
-    let (requests, responses) = if source {
-        tokio::join!(
-            pump(unix_read, tcp_write, true, transfer.clone(), max_bandwidth),
-            pump(tcp_read, unix_write, false, transfer.clone(), 0)
-        )
+    if source {
+        // The VMM closes its side once it has its last answer, or has given
+        // up. Then it is over, also when the destination's host is gone and
+        // its side never ends.
+        let requests = pump(unix_read, tcp_write, true, transfer.clone(), max_bandwidth);
+        let responses = pump(tcp_read, unix_write, false, transfer, 0);
+        tokio::pin!(requests);
+        let ended = tokio::select! {
+            ended = &mut requests => ended,
+            answered = responses => {
+                log_end("responses", answered);
+                requests.await
+            }
+        };
+        log_end("requests", ended);
     } else {
-        tokio::join!(
+        let (requests, responses) = tokio::join!(
             pump(tcp_read, unix_write, true, transfer.clone(), 0),
-            pump(unix_read, tcp_write, false, transfer.clone(), 0)
-        )
-    };
-    if let Err(error) = requests {
-        debug!(sl!(), "the migration's requests ended: {:?}", error);
-    }
-    if let Err(error) = responses {
-        debug!(sl!(), "the migration's responses ended: {:?}", error);
+            pump(unix_read, tcp_write, false, transfer, 0)
+        );
+        log_end("requests", requests);
+        log_end("responses", responses);
     }
 }
 
+fn log_end(what: &str, ended: Result<()>) {
+    if let Err(error) = ended {
+        info!(sl!(), "the migration's {} ended: {:?}", what, error);
+    }
+}
+
+/// Wait until the VMM has given its VM back after a failed transfer, and says
+/// how it stands. `running`: it ran before, and the destination does not have
+/// it, so it is to run again.
+async fn settle(api_socket_path: &str, running: bool) -> Result<State> {
+    let deadline = tokio::time::Instant::now() + VMM_SETTLE_TIMEOUT;
+    // During a migration vm.info tells how the VM stood before it. That it is
+    // over shows in that there is none to cancel any more; until then a cancel
+    // does no harm, as the connection is gone.
+    while cloud_hypervisor_vm_cancel_migration_on(api_socket_path)
+        .await
+        .is_ok()
+    {
+        if tokio::time::Instant::now() > deadline {
+            return Err(anyhow!("the VMM does not end the migration"));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let state = cloud_hypervisor_vm_info_on(api_socket_path)
+        .await
+        .context("the VMM is gone")?
+        .state;
+    if running && matches!(state, State::Paused) {
+        // It saw `Complete` go out and cannot know that it was held back.
+        cloud_hypervisor_vm_resume_on(api_socket_path)
+            .await
+            .context("resume the VM")?;
+        return Ok(State::Running);
+    }
+    Ok(state)
+}
+
+/// The end of a transfer that the VMM began, after its bridge ended.
+async fn conclude(api_socket_path: &str, transfer: &Transfer, running: bool) {
+    let (acknowledged, undecided) = {
+        let state = transfer.lock().unwrap_or_else(|e| e.into_inner());
+        (state.complete_acknowledged, state.complete_unanswered)
+    };
+    if acknowledged {
+        // The VMM ends itself; its own clean-up cannot bring the VM back.
+        set_status(transfer, "completed", String::new());
+        return;
+    }
+    let settled = settle(api_socket_path, running && !undecided).await;
+    let mut state = transfer.lock().unwrap_or_else(|e| e.into_inner());
+    if state.status != "active" {
+        return;
+    }
+    state.undecided = undecided;
+    let mut errors = vec![];
+    if !state.error.is_empty() {
+        errors.push(std::mem::take(&mut state.error));
+    }
+    if undecided {
+        errors.push(
+            "the destination was told to run the VM and its answer was lost: it may hold the VM"
+                .to_string(),
+        );
+    }
+    match settled {
+        Ok(State::Running) if !undecided => {}
+        Ok(State::Paused) if undecided || !running => {}
+        Ok(other) => errors.push(format!("the VM is {other:?} here")),
+        Err(error) => errors.push(format!("the VM did not come back here: {error:#}")),
+    }
+    if errors.is_empty() {
+        errors.push("the connection ended before the destination took the VM".to_string());
+    }
+    state.error = errors.join("; ");
+    state.status = if state.cancel_requested && !undecided {
+        "cancelled"
+    } else {
+        "failed"
+    }
+    .to_string();
+}
+
 /// Send the VM to `uri`: the shim connects, the VMM sends through a unix
-/// socket of the sandbox. Returns the bridge, which a cancel aborts, and
-/// the API call.
+/// socket of the sandbox. Returns what aborts the bridge, for a cancel, and
+/// the task that follows the transfer to its end.
 pub(crate) async fn send(
     id: &str,
     api_socket_path: String,
@@ -223,7 +356,7 @@ pub(crate) async fn send(
     transfer: Transfer,
     params: &MigrationParams,
     user: Option<&VmmUser>,
-) -> Result<(JoinHandle<()>, JoinHandle<()>)> {
+) -> Result<(AbortHandle, JoinHandle<()>)> {
     let MigrationParams {
         downtime_ms,
         max_bandwidth,
@@ -255,6 +388,14 @@ pub(crate) async fn send(
     } else {
         Box::new(tcp)
     };
+    // How the VM is to be found again if it does not leave.
+    let running = matches!(
+        cloud_hypervisor_vm_info_on(&api_socket_path)
+            .await
+            .context("migration_failed: the state of the VM")?
+            .state,
+        State::Running
+    );
     let path = socket_path(id, OUT_SOCKET);
     let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path)
@@ -264,18 +405,22 @@ pub(crate) async fn send(
     }
     let bridge_transfer = transfer.clone();
     let bridge_task = tokio::spawn(async move {
-        match listener.accept().await {
-            Ok((unix, _)) => bridge(tcp, unix, bridge_transfer, true, max_bandwidth).await,
-            Err(error) => set_status(
-                &bridge_transfer,
-                "failed",
-                format!("the VMM did not connect for the transfer: {error}"),
-            ),
-        }
+        let accepted = tokio::time::timeout(VMM_CONNECT_TIMEOUT, listener.accept()).await;
+        let error = match accepted {
+            Ok(Ok((unix, _))) => {
+                return bridge(tcp, unix, bridge_transfer, true, max_bandwidth).await;
+            }
+            Ok(Err(error)) => error.to_string(),
+            Err(_) => "timed out".to_string(),
+        };
+        let mut state = bridge_transfer.lock().unwrap_or_else(|e| e.into_inner());
+        state.error = format!("the VMM did not connect for the transfer: {error}");
     });
+    let abort = bridge_task.abort_handle();
     let destination_url = format!("unix:{}", path.display());
-    let api_task = tokio::spawn(async move {
-        let result = cloud_hypervisor_vm_send_migration_on(
+    let end_task = tokio::spawn(async move {
+        // This answers as soon as the VMM has begun.
+        let begun = cloud_hypervisor_vm_send_migration_on(
             &api_socket_path,
             VmSendMigrationData {
                 destination_url,
@@ -285,41 +430,19 @@ pub(crate) async fn send(
             },
         )
         .await;
-        let _ = std::fs::remove_file(&path);
-        let pause_again = {
-            let mut state = transfer.lock().unwrap_or_else(|e| e.into_inner());
-            match result {
-                Ok(_) => {
-                    state.status = "completed".to_string();
-                    false
-                }
-                Err(error) if state.complete_acknowledged => {
-                    // The destination took the VM; the VMM's error came
-                    // after that, and it resumed its own copy: one writer.
-                    state.status = "completed".to_string();
-                    state.error =
-                        format!("the API answered after the destination took the VM: {error:#}");
-                    true
-                }
-                Err(error) if state.cancel_requested => {
-                    state.status = "cancelled".to_string();
-                    state.error = format!("{error:#}");
-                    false
-                }
-                Err(error) => {
-                    state.status = "failed".to_string();
-                    state.error = format!("{error:#}");
-                    false
-                }
+        match begun {
+            Ok(_) => {
+                let _ = bridge_task.await;
+                conclude(&api_socket_path, &transfer, running).await;
             }
-        };
-        if pause_again {
-            if let Err(error) = cloud_hypervisor_vm_pause_on(&api_socket_path).await {
-                error!(sl!(), "stop the VM the destination took: {:?}", error);
+            Err(error) => {
+                bridge_task.abort();
+                set_status(&transfer, "failed", format!("{error:#}"));
             }
         }
+        let _ = std::fs::remove_file(&path);
     });
-    Ok((bridge_task, api_task))
+    Ok((abort, end_task))
 }
 
 /// Receive the VM: the VMM listens on a unix socket of the sandbox, the
@@ -507,7 +630,7 @@ impl CloudHypervisorInner {
             ));
         }
         let transfer = new_transfer();
-        let (bridge, api) = send(
+        let (bridge, end) = send(
             &self.id,
             get_api_socket_path(&self.id)?,
             uri,
@@ -516,9 +639,8 @@ impl CloudHypervisorInner {
             self.vmm_user.as_ref(),
         )
         .await?;
-        self.bridge = Some(bridge.abort_handle());
-        self.migration_tasks.push(bridge);
-        self.migration_tasks.push(api);
+        self.bridge = Some(bridge);
+        self.migration_tasks.push(end);
         self.transfer = Some(transfer);
         Ok(())
     }
@@ -534,6 +656,7 @@ impl CloudHypervisorInner {
     }
 
     /// Drop the bridge: the VMM reads a failed transfer and resumes its VM.
+    /// Not once the destination was told to run it.
     pub(crate) fn migration_cancel(&mut self) -> Result<()> {
         let transfer = self
             .transfer
@@ -544,9 +667,9 @@ impl CloudHypervisorInner {
             if state.status != "active" {
                 return Err(anyhow!("migration_invalid: the transfer ended"));
             }
-            if state.complete_acknowledged {
+            if state.complete_acknowledged || state.complete_unanswered {
                 return Err(anyhow!(
-                    "migration_invalid: the destination took the VM already"
+                    "migration_invalid: the destination was told to run the VM already"
                 ));
             }
             state.cancel_requested = true;
@@ -635,16 +758,47 @@ mod tests {
         // Config with a payload, answered Ok; Complete, answered Ok.
         let mut config = frame(2, 5);
         config.extend_from_slice(b"hello");
-        requests.feed(&config[..7], true, &transfer);
-        requests.feed(&config[7..], true, &transfer);
-        responses.feed(&frame(STATUS_OK, 0), false, &transfer);
+        requests.feed(&config[..7], true, &transfer).unwrap();
+        requests.feed(&config[7..], true, &transfer).unwrap();
+        responses
+            .feed(&frame(STATUS_OK, 0), false, &transfer)
+            .unwrap();
         assert!(!transfer.lock().unwrap().complete_acknowledged);
-        requests.feed(&frame(COMMAND_COMPLETE, 0), true, &transfer);
+        requests
+            .feed(&frame(COMMAND_COMPLETE, 0), true, &transfer)
+            .unwrap();
         let ok = frame(STATUS_OK, 0);
-        responses.feed(&ok[..3], false, &transfer);
+        responses.feed(&ok[..3], false, &transfer).unwrap();
         assert!(!transfer.lock().unwrap().complete_acknowledged);
-        responses.feed(&ok[3..], false, &transfer);
+        responses.feed(&ok[3..], false, &transfer).unwrap();
         assert!(transfer.lock().unwrap().complete_acknowledged);
+    }
+
+    #[test]
+    fn the_contents_of_memory_are_no_frames() {
+        // Two ranges, whose contents look like the answer to everything.
+        let mut sent = frame(COMMAND_MEMORY, 32);
+        for (address, length) in [(0x1000u64, 48u64), (0x8000, 21)] {
+            sent.extend_from_slice(&address.to_le_bytes());
+            sent.extend_from_slice(&length.to_le_bytes());
+        }
+        sent.extend_from_slice(&frame(COMMAND_COMPLETE, u64::MAX).repeat(3));
+        sent.extend_from_slice(&[0xff; 21]);
+        sent.extend_from_slice(&frame(3, 2));
+        sent.extend_from_slice(b"{}");
+        let complete = frame(COMMAND_COMPLETE, 0);
+        // However the reads split it.
+        for step in [1, 7, 16, 40, 1000] {
+            let transfer = new_transfer();
+            let mut requests = Frames::default();
+            for part in sent.chunks(step) {
+                requests.feed(part, true, &transfer).unwrap();
+            }
+            assert!(!transfer.lock().unwrap().complete_unanswered);
+            assert_eq!(transfer.lock().unwrap().last_command, 3);
+            requests.feed(&complete, true, &transfer).unwrap();
+            assert!(transfer.lock().unwrap().complete_unanswered);
+        }
     }
 
     #[test]
@@ -652,9 +806,225 @@ mod tests {
         let transfer = new_transfer();
         let mut requests = Frames::default();
         let mut responses = Frames::default();
-        requests.feed(&frame(COMMAND_COMPLETE, 0), true, &transfer);
-        responses.feed(&frame(2, 0), false, &transfer);
+        requests
+            .feed(&frame(COMMAND_COMPLETE, 0), true, &transfer)
+            .unwrap();
+        assert!(transfer.lock().unwrap().complete_unanswered);
+        responses.feed(&frame(2, 0), false, &transfer).unwrap();
         assert!(!transfer.lock().unwrap().complete_acknowledged);
+        assert!(!transfer.lock().unwrap().complete_unanswered);
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Destination {
+        TakesTheVm,
+        /// It ends the connection in place of the answer to the first request.
+        Dies,
+        Refuses,
+        /// It ends the connection in place of the answer to `Complete`.
+        LosesTheAnswer,
+        /// It waits with the answer to the first request until a cancel came.
+        IsCancelled,
+    }
+
+    struct Told {
+        progress: MigrationProgress,
+        /// What was asked of the VMM, apart from how it stands.
+        calls: Vec<String>,
+        /// Whether `Complete` reached the destination.
+        completed: bool,
+    }
+
+    /// A transfer between a VMM that does as Cloud Hypervisor 55 does, and a
+    /// destination that ends it as it is told to.
+    async fn transfer(end: Destination) -> Told {
+        use std::io::{Read, Write};
+        use std::os::unix::net::{UnixListener, UnixStream};
+
+        fn read_frame(from: &mut impl Read) -> std::io::Result<u16> {
+            let mut header = [0u8; HEADER];
+            from.read_exact(&mut header)?;
+            Ok(u16::from_le_bytes([header[0], header[1]]))
+        }
+
+        struct Vmm {
+            state: &'static str,
+            migrating: bool,
+            calls: Vec<String>,
+        }
+        let vmm = Arc::new(Mutex::new(Vmm {
+            state: "Running",
+            migrating: false,
+            calls: vec![],
+        }));
+        let id = format!("kata-test-{}-{}", std::process::id(), end as u8);
+        let directory = get_vmm_socket_dir(&id);
+        std::fs::create_dir_all(&directory).unwrap();
+        let api_path = format!("{directory}/api.sock");
+        let mut config = ch_config::VmConfig::default();
+        config.cpus.max_phys_bits = 46;
+        let config = serde_json::to_string(&config).unwrap();
+        let api = UnixListener::bind(&api_path).unwrap();
+
+        let served = vmm.clone();
+        std::thread::spawn(move || {
+            for stream in api.incoming() {
+                let mut stream = stream.unwrap();
+                // The whole request: the body is written on its own.
+                let mut request = String::new();
+                while !request.contains("\r\n\r\n")
+                    || (request.contains("Content-Length") && !request.ends_with('}'))
+                {
+                    let mut part = [0u8; 4096];
+                    let n = stream.read(&mut part).unwrap();
+                    request.push_str(std::str::from_utf8(&part[..n]).unwrap());
+                }
+                let call = request
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap()
+                    .rsplit('/')
+                    .next()
+                    .unwrap()
+                    .to_string();
+                let mut state = served.lock().unwrap();
+                if call != "vm.info" {
+                    state.calls.push(call.clone());
+                }
+                let answer = match call.as_str() {
+                    "vm.info" => {
+                        // While it migrates it tells how the VM stood before.
+                        let now = if state.migrating {
+                            "Running"
+                        } else {
+                            state.state
+                        };
+                        let body = format!(r#"{{"config":{config},"state":"{now}"}}"#);
+                        format!(
+                            "HTTP/1.1 200 \r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                    "vm.cancel-migration" if !state.migrating => {
+                        "HTTP/1.1 409 \r\nContent-Length: 4\r\n\r\nnone".to_string()
+                    }
+                    _ => "HTTP/1.1 204 \r\n\r\n".to_string(),
+                };
+                if call == "vm.resume" {
+                    state.state = "Running";
+                }
+                if call == "vm.send-migration" {
+                    state.migrating = true;
+                    let url = request.split("unix:").nth(1).unwrap();
+                    let path = url.split('"').next().unwrap().to_string();
+                    let vmm = served.clone();
+                    std::thread::spawn(move || {
+                        let mut socket = UnixStream::connect(path).unwrap();
+                        let mut ask = |command| -> std::io::Result<u16> {
+                            socket.write_all(&frame(command, 0))?;
+                            read_frame(&mut socket)
+                        };
+                        let first = ask(1);
+                        let last = first.is_ok().then(|| ask(COMMAND_COMPLETE));
+                        drop(socket);
+                        // It takes its time to give the VM back.
+                        std::thread::sleep(Duration::from_millis(200));
+                        let mut state = vmm.lock().unwrap();
+                        state.state = match last {
+                            Some(Err(_)) => "Paused",
+                            _ => "Running",
+                        };
+                        state.migrating = false;
+                    });
+                }
+                drop(state);
+                stream.write_all(answer.as_bytes()).unwrap();
+            }
+        });
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let uri = format!("tcp:{}", listener.local_addr().unwrap());
+        let (cancelled, wait_for_cancel) = std::sync::mpsc::channel::<()>();
+        let destination = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            assert_eq!(read_frame(&mut socket).unwrap(), 1);
+            match end {
+                Destination::Dies => return false,
+                Destination::IsCancelled => wait_for_cancel.recv().unwrap(),
+                _ => {}
+            }
+            socket.write_all(&frame(STATUS_OK, 0)).unwrap();
+            if !matches!(read_frame(&mut socket), Ok(COMMAND_COMPLETE)) {
+                return false;
+            }
+            match end {
+                Destination::Refuses => socket.write_all(&frame(2, 0)).unwrap(),
+                Destination::LosesTheAnswer => {}
+                _ => socket.write_all(&frame(STATUS_OK, 0)).unwrap(),
+            }
+            true
+        });
+
+        let transfer = new_transfer();
+        let params = MigrationParams::default();
+        let (_abort, task) = send(&id, api_path, &uri, transfer.clone(), &params, None)
+            .await
+            .unwrap();
+        if end == Destination::IsCancelled {
+            while !vmm.lock().unwrap().migrating {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            // As late as a cancel can be: the bridge still stands.
+            transfer.lock().unwrap().cancel_requested = true;
+            cancelled.send(()).unwrap();
+        }
+        assert_eq!(progress(&transfer).status, "active");
+        task.await.unwrap();
+        let completed = destination.join().unwrap();
+        std::fs::remove_dir_all(&directory).unwrap();
+        let calls = vmm.lock().unwrap().calls.clone();
+        Told {
+            progress: progress(&transfer),
+            calls,
+            completed,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_end_is_that_of_the_transfer_not_of_the_call() {
+        let told = transfer(Destination::TakesTheVm).await;
+        assert_eq!(told.progress.status, "completed");
+        assert_eq!(told.progress.error, "");
+        assert_eq!(told.calls, ["vm.send-migration"]);
+
+        for end in [Destination::Dies, Destination::Refuses] {
+            let told = transfer(end).await;
+            assert_eq!(told.progress.status, "failed");
+            assert!(!told.progress.undecided);
+            // It was waited for until the VMM had the VM back.
+            let cancels = told.calls.iter().filter(|c| *c == "vm.cancel-migration");
+            assert!(cancels.count() > 1, "{:?}", told.calls);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lost_answer_to_complete_is_undecided() {
+        let told = transfer(Destination::LosesTheAnswer).await;
+        assert!(told.completed);
+        assert_eq!(told.progress.status, "failed");
+        assert!(told.progress.undecided);
+        assert!(told.progress.error.contains("may hold the VM"));
+        assert!(!told.calls.contains(&"vm.resume".to_string()));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancel_holds_complete_back() {
+        let told = transfer(Destination::IsCancelled).await;
+        assert!(!told.completed);
+        assert_eq!(told.progress.status, "cancelled");
+        assert!(!told.progress.undecided);
+        // The VMM cannot know that it did not arrive.
+        assert_eq!(told.calls.last().unwrap(), "vm.resume");
     }
 
     #[test]

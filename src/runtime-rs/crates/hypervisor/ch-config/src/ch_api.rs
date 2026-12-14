@@ -119,6 +119,17 @@ pub async fn cloud_hypervisor_vm_pause_on(api_socket_path: &str) -> Result<Optio
     api_command_on(api_socket_path, "PUT", "vm.pause", None).await
 }
 
+pub async fn cloud_hypervisor_vm_resume_on(api_socket_path: &str) -> Result<Option<String>> {
+    api_command_on(api_socket_path, "PUT", "vm.resume", None).await
+}
+
+/// Refused when no migration is under way.
+pub async fn cloud_hypervisor_vm_cancel_migration_on(
+    api_socket_path: &str,
+) -> Result<Option<String>> {
+    api_command_on(api_socket_path, "PUT", "vm.cancel-migration", None).await
+}
+
 pub async fn cloud_hypervisor_vm_info_on(api_socket_path: &str) -> Result<VmInfo> {
     let response = api_command_on(api_socket_path, "GET", "vm.info", None).await?;
     let vm_info = response.ok_or(anyhow!("failed to get vminfo"))?;
