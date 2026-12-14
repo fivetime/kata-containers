@@ -43,5 +43,6 @@ default UpdateContainerRequest := true
 default UpdateEphemeralMountsRequest := true
 default UpdateInterfaceRequest := true
 default UpdateRoutesRequest := true
+default VolumeStatsRequest := true
 default WaitProcessRequest := true
 default WriteStreamRequest := true

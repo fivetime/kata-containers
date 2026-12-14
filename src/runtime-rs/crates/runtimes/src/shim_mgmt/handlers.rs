@@ -13,9 +13,9 @@ use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
 use common::Sandbox;
 use http_body_util::{BodyExt, Full};
-use hyper::{body::Incoming, Method, Request, Response, StatusCode};
+use hyper::{body::Incoming, Method, Request, Response, StatusCode, Uri};
 use std::{str, sync::Arc};
-use url::Url;
+use url::form_urlencoded;
 
 use shim_interface::shim_mgmt::{
     AGENT_POLICY_URL, AGENT_URL, DIRECT_VOLUME_PATH_KEY, DIRECT_VOLUME_RESIZE_URL,
@@ -119,22 +119,27 @@ async fn generic_ip_table_handler(
     }
 }
 
+/// The volume a request names in its query.
+fn volume_path(uri: &Uri) -> Result<String> {
+    // A request over a socket has only a path and a query, not a whole URL.
+    form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
+        .find(|(key, _)| key == DIRECT_VOLUME_PATH_KEY)
+        .map(|(_, path)| path.into_owned())
+        .context("shim-mgmt: volume path key not found in request params")
+}
+
 async fn direct_volume_stats_handler(
     sandbox: Arc<dyn Sandbox>,
     req: Request<Incoming>,
 ) -> Result<Response<Full<Bytes>>> {
-    let params = Url::parse(&req.uri().to_string())
-        .map_err(|e| anyhow!(e))?
-        .query_pairs()
-        .into_owned()
-        .collect::<std::collections::HashMap<String, String>>();
-    let volume_path = params
-        .get(DIRECT_VOLUME_PATH_KEY)
-        .context("shim-mgmt: volume path key not found in request params")?;
-    let result = sandbox.direct_volume_stats(volume_path).await;
-    match result {
+    let volume_path = volume_path(req.uri())?;
+    match sandbox.direct_volume_stats(&volume_path).await {
         Ok(stats) => Ok(Response::new(Full::new(Bytes::from(stats)))),
-        _ => Err(anyhow!("handler: Failed to get volume stats")),
+        Err(e) => Ok(Response::builder()
+            .status(StatusCode::INTERNAL_SERVER_ERROR)
+            .body(Full::new(Bytes::from(format!(
+                "Failed to get volume stats: {e:#}"
+            ))))?),
     }
 }
 
@@ -191,5 +196,26 @@ async fn set_agent_policy_handler(
             Ok(Response::new(Full::new(Bytes::from(""))))
         }
         _ => Err(anyhow!("Set agent policy only takes PUT method")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_volume_path() {
+        let path = |uri: &str| volume_path(&uri.parse().unwrap()).ok();
+        // As it comes over the socket, and as a whole URL.
+        for start in ["", "http://shim"] {
+            assert_eq!(
+                path(&format!(
+                    "{start}/direct-volume/stats?a=b&path=%2Fa%20b%2Fc%3D1"
+                ))
+                .as_deref(),
+                Some("/a b/c=1")
+            );
+            assert_eq!(path(&format!("{start}/direct-volume/stats")), None);
+        }
     }
 }
