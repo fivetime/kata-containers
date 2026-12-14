@@ -43,6 +43,7 @@ pub trait Sandbox: Send + Sync {
     async fn get_iptables(&self, is_ipv6: bool) -> Result<Vec<u8>>;
     async fn direct_volume_stats(&self, volume_path: &str) -> Result<String>;
     async fn direct_volume_resize(&self, resize_req: agent::ResizeVolumeRequest) -> Result<()>;
+    async fn update_storage_tls(&self, req: agent::UpdateStorageTlsRequest) -> Result<()>;
     async fn agent_sock(&self) -> Result<String>;
     async fn wait_process(
         &self,

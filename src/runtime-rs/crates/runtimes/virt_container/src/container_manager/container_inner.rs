@@ -576,6 +576,12 @@ mod tests {
         async fn resize_volume(&self, _: agent::ResizeVolumeRequest) -> Result<agent::Empty> {
             unimplemented!()
         }
+        async fn update_storage_tls(
+            &self,
+            _: agent::UpdateStorageTlsRequest,
+        ) -> Result<agent::Empty> {
+            unimplemented!()
+        }
         async fn get_guest_details(
             &self,
             _: agent::GetGuestDetailsRequest,

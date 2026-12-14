@@ -1138,6 +1138,9 @@ mod tests {
         async fn direct_volume_resize(&self, _req: agent::ResizeVolumeRequest) -> Result<()> {
             unimplemented!()
         }
+        async fn update_storage_tls(&self, _req: agent::UpdateStorageTlsRequest) -> Result<()> {
+            unimplemented!()
+        }
         async fn agent_sock(&self) -> Result<String> {
             unimplemented!()
         }

@@ -30,6 +30,7 @@ default RemoveContainerRequest := true
 default RemoveStaleVirtiofsShareMountsRequest := true
 default ReseedRandomDevRequest := true
 default ResizeVolumeRequest := true
+default UpdateStorageTlsRequest := true
 default ResumeContainerRequest := true
 default SetGuestDateTimeRequest := true
 default SetPolicyRequest := true

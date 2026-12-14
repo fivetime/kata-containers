@@ -12,6 +12,7 @@ pub const DIRECT_VOLUME_PATH_KEY: &str = "path";
 pub const DIRECT_VOLUME_STATS_URL: &str = "/direct-volume/stats";
 /// URL for resizing direct volume
 pub const DIRECT_VOLUME_RESIZE_URL: &str = "/direct-volume/resize";
+pub const STORAGE_TLS_URL: &str = "/storage-tls";
 /// URL for querying agent's socket
 pub const AGENT_URL: &str = "/agent-url";
 /// URL for operation on guest iptable (ipv4)

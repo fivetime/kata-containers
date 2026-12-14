@@ -19,10 +19,12 @@ use nix::mount::{umount2, MntFlags, MsFlags};
 use nix::unistd::Gid;
 use protocols::agent::Storage;
 use slog::Logger;
+use tokio::sync::Mutex;
 use tokio::time::{timeout, timeout_at};
 use tracing::instrument;
 
 use crate::mount::baremount;
+use crate::sandbox::Sandbox;
 use crate::storage::{new_device, StorageContext, StorageHandler, MODE_SETGID};
 use crate::storage_network::{run_in_netns, StorageNetwork};
 
@@ -54,6 +56,8 @@ const TLS_CLIENT: &str = "/usr/sbin/tlshd";
 const TLS_DIR: &str = "/run/kata-containers/storage-tls";
 
 /// In `Storage.driver_options`, each followed by `=` and a PEM.
+const TLS_CA_FILE: &str = "ca.pem";
+const TLS_CERT_FILE: &str = "cert.pem";
 const TLS_CA: &str = "tls.ca";
 const TLS_CERT: &str = "tls.cert";
 const TLS_KEY: &str = "tls.key";
@@ -91,19 +95,9 @@ impl TlsIdentity {
             .mode(0o700)
             .create(dir)
             .context("make the directory of the TLS client")?;
-        let put = |name: &str, content: &str| -> Result<PathBuf> {
-            let path = dir.join(name);
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&path)?;
-            file.write_all(content.as_bytes())?;
-            Ok(path)
-        };
-        let ca = put("ca.pem", &self.ca)?;
-        let cert = put("cert.pem", &self.cert)?;
+        let put = |name: &str, content: &str| put_private(dir, name, content);
+        let ca = put(TLS_CA_FILE, &self.ca)?;
+        let cert = put(TLS_CERT_FILE, &self.cert)?;
         let key = put("key.pem", &self.key)?;
         let config = put(
             "tlshd.conf",
@@ -126,6 +120,55 @@ impl TlsIdentity {
             .spawn()
             .with_context(|| format!("start {TLS_CLIENT}"))
     }
+}
+
+/// A file only the agent reads, there whole or not at all: the handshake
+/// daemon reads these anew for every handshake, and a mount whose handshake
+/// was refused once does not come back.
+fn put_private(dir: &Path, name: &str, content: &str) -> Result<PathBuf> {
+    let path = dir.join(name);
+    let partial = dir.join(format!(".{name}.new"));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&partial)?;
+    file.write_all(content.as_bytes())?;
+    file.sync_all()?;
+    fs::rename(&partial, &path)?;
+    Ok(path)
+}
+
+fn replace_tls_files(dir: &Path, cert: &str, ca: &str) -> Result<()> {
+    for (name, content) in [(TLS_CERT_FILE, cert), (TLS_CA_FILE, ca)] {
+        if content.is_empty() {
+            continue;
+        }
+        if !content.contains("-----BEGIN CERTIFICATE-----") {
+            return Err(anyhow!("{name}: not a PEM certificate"));
+        }
+        if content.contains("PRIVATE KEY") {
+            return Err(anyhow!("{name}: a key is not taken here"));
+        }
+        put_private(dir, name, content).with_context(|| format!("replace {name}"))?;
+    }
+    Ok(())
+}
+
+/// Give the sandbox's TLS client a new certificate for the key it has, or a
+/// new authority to believe the server by. Connections that stand are not
+/// touched; the next handshake uses what is here.
+pub async fn update_tls(sandbox: &Arc<Mutex<Sandbox>>, cert: &str, ca: &str) -> Result<()> {
+    let sandbox = sandbox.lock().await;
+    let started = sandbox
+        .storage_network
+        .as_ref()
+        .is_some_and(|network| network.tls_client.is_some());
+    if !started {
+        return Err(anyhow!("the sandbox has no TLS client for its storage"));
+    }
+    replace_tls_files(Path::new(TLS_DIR), cert, ca)
 }
 
 /// Mounts an NFS export over the storage network of the sandbox.
@@ -351,6 +394,35 @@ mod tests {
         let config = fs::read_to_string(home.join("tlshd.conf")).unwrap();
         assert!(config.contains(&format!("x509.private_key={}", key.display())));
         assert!(config.contains("[authenticate.client]"));
+    }
+
+    #[test]
+    fn test_replace_tls_files() {
+        let dir = tempdir().unwrap();
+        let read = |name: &str| fs::read_to_string(dir.path().join(name)).unwrap();
+        let pem = |what: &str| format!("-----BEGIN CERTIFICATE-----\n{what}\n");
+        put_private(dir.path(), TLS_CERT_FILE, &pem("old")).unwrap();
+        put_private(dir.path(), TLS_CA_FILE, &pem("old ca")).unwrap();
+        put_private(dir.path(), "key.pem", "KEY").unwrap();
+
+        // Only what is given is replaced, and the key never.
+        replace_tls_files(dir.path(), &pem("new"), "").unwrap();
+        assert_eq!(read(TLS_CERT_FILE), pem("new"));
+        assert_eq!(read(TLS_CA_FILE), pem("old ca"));
+        assert_eq!(read("key.pem"), "KEY");
+        let cert = dir.path().join(TLS_CERT_FILE);
+        assert_eq!(fs::metadata(&cert).unwrap().mode() & 0o777, 0o600);
+        // Nothing half written is left beside them.
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
+
+        replace_tls_files(dir.path(), "", &pem("new ca")).unwrap();
+        assert_eq!(read(TLS_CA_FILE), pem("new ca"));
+
+        // What is not a certificate leaves the one there in place.
+        assert!(replace_tls_files(dir.path(), "junk", "").is_err());
+        let key = "-----BEGIN CERTIFICATE-----\n-----BEGIN PRIVATE KEY-----\n";
+        assert!(replace_tls_files(dir.path(), key, "").is_err());
+        assert_eq!(read(TLS_CERT_FILE), pem("new"));
     }
 
     #[test]

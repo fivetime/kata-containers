@@ -2017,6 +2017,14 @@ impl Sandbox for VirtSandbox {
         Ok(())
     }
 
+    async fn update_storage_tls(&self, req: agent::UpdateStorageTlsRequest) -> Result<()> {
+        self.agent
+            .update_storage_tls(req)
+            .await
+            .context("sandbox: failed to update the TLS client of the storage")?;
+        Ok(())
+    }
+
     async fn set_iptables(&self, is_ipv6: bool, data: Vec<u8>) -> Result<Vec<u8>> {
         info!(sl!(), "sb: set_iptables invoked");
         let req = SetIPTablesRequest { is_ipv6, data };

@@ -1933,6 +1933,21 @@ impl agent_ttrpc::AgentService for AgentService {
         Ok(Empty::new())
     }
 
+    // Not traced: nothing in it is secret, but it is long.
+    async fn update_storage_tls(
+        &self,
+        _ctx: &TtrpcContext,
+        req: protocols::agent::UpdateStorageTlsRequest,
+    ) -> ttrpc::Result<Empty> {
+        is_allowed(&req).await?;
+
+        crate::storage::update_tls(&self.sandbox, &req.cert, &req.ca)
+            .await
+            .map_ttrpc_err(|e| format!("{e:#}"))?;
+
+        Ok(Empty::new())
+    }
+
     async fn add_swap(
         &self,
         ctx: &TtrpcContext,
