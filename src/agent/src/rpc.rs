@@ -2062,8 +2062,9 @@ fn get_volume_capacity_stats(path: &str) -> Result<VolumeUsage> {
     let stat = statfs::statfs(path)?;
     let block_size = stat.block_size() as u64;
     usage.total = stat.blocks() * block_size;
-    usage.available = stat.blocks_free() * block_size;
-    usage.used = usage.total - usage.available;
+    // Without what is reserved for root, which counts as neither.
+    usage.available = stat.blocks_available() * block_size;
+    usage.used = (stat.blocks() - stat.blocks_free()) * block_size;
     usage.unit = VolumeUsage_Unit::BYTES.into();
 
     Ok(usage)

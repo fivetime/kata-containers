@@ -16,7 +16,9 @@ use kata_types::device::DRIVER_BLK_CCW_TYPE;
 use kata_types::device::{
     DRIVER_BLK_MMIO_TYPE, DRIVER_BLK_PCI_TYPE, DRIVER_NVDIMM_TYPE, DRIVER_SCSI_TYPE,
 };
-use kata_types::mount::{StorageDevice, KATA_BLOCK_VOLUME_CREATE_FS};
+use kata_types::mount::{
+    StorageDevice, KATA_BLOCK_VOLUME_CHECK_AND_GROW_FS, KATA_BLOCK_VOLUME_CREATE_FS,
+};
 use nix::sys::stat::{major, minor};
 use protocols::agent::Storage;
 use tracing::instrument;
@@ -30,8 +32,10 @@ use crate::device::block_device_handler::{
 };
 use crate::device::nvdimm_device_handler::wait_for_pmem_device;
 use crate::device::scsi_device_handler::get_scsi_device_name;
+use crate::mount::{is_mounted, remove_mounts};
 use crate::storage::{
-    common_storage_handler, new_device, set_ownership, StorageContext, StorageHandler,
+    common_storage_handler, grow_to_device, mount_storage, new_device, set_ownership,
+    StorageContext, StorageHandler,
 };
 use slog::Logger;
 #[cfg(target_arch = "s390x")]
@@ -39,6 +43,9 @@ use std::str::FromStr;
 
 const EPHEMERAL_ENCRYPTION_DRIVER_OPTION: &str = "encryption_key=ephemeral";
 const MKFS_EXT4: &str = "mkfs.ext4";
+const E2FSCK: &str = "e2fsck";
+/// Exit status of e2fsck: there were errors and all of them are corrected.
+const E2FSCK_CORRECTED: i32 = 1;
 const BLOCK_EMPTYDIR_EXT4_MKFS_OPTS: [&str; 8] =
     ["-O", "^has_journal", "-m", "0", "-i", "163840", "-I", "128"];
 
@@ -83,9 +90,61 @@ async fn handle_block_storage(
         if options.should_create_filesystem {
             ensure_block_filesystem(logger, storage).await?;
         }
+        if storage
+            .driver_options
+            .iter()
+            .any(|opt| opt == KATA_BLOCK_VOLUME_CHECK_AND_GROW_FS)
+        {
+            check_ext4_filesystem(logger, &storage.source).await?;
+            if let Err(e) = mount_and_grow(logger, storage).await {
+                // Nothing records the mount yet, and the next attempt could
+                // not check a filesystem that is in use.
+                if matches!(is_mounted(&storage.mount_point), Ok(true)) {
+                    remove_mounts(&[&storage.mount_point])?;
+                }
+                return Err(e);
+            }
+            return new_device(storage.mount_point.clone());
+        }
         let path = common_storage_handler(logger, storage)?;
         new_device(path)
     }
+}
+
+/// Repair what can be repaired without a decision, like a host does at boot.
+/// The kernel replays the journal by itself, but mounts a filesystem that is
+/// marked as damaged, and refuses to grow it.
+async fn check_ext4_filesystem(logger: &Logger, source: &str) -> Result<()> {
+    let output = {
+        // Keep the agent SIGCHLD handler from reaping this child before
+        // tokio::process observes it.
+        let _locker = rustjail::container::WAIT_PID_LOCKER.lock().await;
+        tokio::process::Command::new(E2FSCK)
+            .arg("-p")
+            .arg(source)
+            .output()
+            .await
+            .with_context(|| format!("run {E2FSCK} for {source}"))?
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    match output.status.code() {
+        Some(0) => Ok(()),
+        Some(E2FSCK_CORRECTED) => {
+            warn!(logger, "repaired the filesystem"; "source" => source, "output" => %stdout);
+            Ok(())
+        }
+        _ => Err(anyhow!(
+            "{E2FSCK} of {source} failed, the volume needs a repair by hand: {}, stdout={stdout}, stderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        )),
+    }
+}
+
+async fn mount_and_grow(logger: &Logger, storage: &Storage) -> Result<()> {
+    mount_storage(logger, storage)?;
+    grow_to_device(Path::new(&storage.mount_point), Path::new(&storage.source)).await?;
+    set_ownership(logger, storage)
 }
 
 fn block_storage_driver_options(storage: &Storage) -> Result<BlockStorageDriverOptions> {
@@ -219,6 +278,78 @@ mod tests {
                 should_create_filesystem: true,
             }
         );
+    }
+
+    fn run(cmd: &str, args: &[&str]) -> String {
+        let out = std::process::Command::new(cmd).args(args).output().unwrap();
+        assert!(out.status.success(), "{} {:?}: {:?}", cmd, args, out);
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn check_and_grow_a_volume() {
+        test_utils::skip_if_not_root!();
+        const MIB: u64 = 1024 * 1024;
+        let logger = Logger::root(slog::Discard, slog::o!());
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("image");
+        let f = fs::File::create(&image).unwrap();
+        f.set_len(64 * MIB).unwrap();
+        let image = image.to_str().unwrap();
+        run("mkfs.ext4", &["-q", "-F", image]);
+        // Marked as damaged: the kernel mounts it, but does not grow it.
+        run("debugfs", &["-w", "-R", "ssv state 2", image]);
+        f.set_len(256 * MIB).unwrap();
+        let loop_dev = run("losetup", &["-f", "--show", image]);
+
+        let mut storage = storage_with_driver_options(&[KATA_BLOCK_VOLUME_CHECK_AND_GROW_FS]);
+        storage.source = loop_dev.clone();
+        storage.fstype = "ext4".to_string();
+        storage.mount_point = dir.path().join("mnt").to_str().unwrap().to_string();
+
+        storage.fs_group = Some(protocols::agent::FSGroup {
+            group_id: 1000,
+            ..Default::default()
+        })
+        .into();
+        let grown = handle_block_storage(&logger, &storage, "").await;
+        let size = nix::sys::statfs::statfs(storage.mount_point.as_str())
+            .map(|s| s.blocks() * s.block_size() as u64);
+        let mounted = is_mounted(&storage.mount_point);
+        let _ = remove_mounts(&[&storage.mount_point]);
+
+        // Nothing that can be repaired without a decision.
+        run(
+            "dd",
+            &[
+                "if=/dev/urandom",
+                &format!("of={loop_dev}"),
+                "bs=1k",
+                "seek=2",
+                "count=64",
+                "conv=notrunc",
+            ],
+        );
+        run(
+            "dd",
+            &[
+                "if=/dev/zero",
+                &format!("of={loop_dev}"),
+                "bs=1k",
+                "count=2",
+                "conv=notrunc",
+            ],
+        );
+        let broken = handle_block_storage(&logger, &storage, "").await;
+        let broken_mounted = is_mounted(&storage.mount_point);
+        run("losetup", &["-d", &loop_dev]);
+
+        grown.unwrap();
+        assert!(mounted.unwrap());
+        assert!(size.unwrap() > 200 * MIB);
+        assert!(format!("{:#}", broken.err().unwrap()).contains("repair by hand"));
+        assert!(!broken_mounted.unwrap());
     }
 
     #[test]

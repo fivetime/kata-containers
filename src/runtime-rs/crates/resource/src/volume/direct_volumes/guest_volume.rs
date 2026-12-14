@@ -30,7 +30,8 @@ use base64::{engine::general_purpose::URL_SAFE, Engine as _};
 use hypervisor::device::device_manager::DeviceManager;
 use kata_types::device::{DRIVER_EPHEMERAL_TYPE, DRIVER_VOLUME_SUB_PATH_TYPE};
 use kata_types::mount::{
-    kata_guest_sandbox_dir, DirectVolumeMountInfo, KATA_EPHEMERAL_VOLUME_TYPE, KATA_VOLUME_SUB_PATH,
+    kata_guest_sandbox_dir, DirectVolumeMountInfo, KATA_BLOCK_VOLUME_CHECK_AND_GROW_FS,
+    KATA_EPHEMERAL_VOLUME_TYPE, KATA_VOLUME_SUB_PATH,
 };
 use oci_spec::runtime as oci;
 use rand::RngExt;
@@ -144,6 +145,12 @@ pub(crate) fn shared_mount(
     let sandbox_dir = kata_guest_sandbox_dir();
     base.mount_point = shared_mount_point(volume_id);
     base.fs_group = fs_group(mount_info)?;
+    // The host does not look into the filesystem, and may have made the
+    // device larger while no VM had it.
+    if base.fs_type == "ext4" && !base.options.iter().any(|o| o == "ro") {
+        base.driver_options
+            .push(KATA_BLOCK_VOLUME_CHECK_AND_GROW_FS.to_string());
+    }
 
     let mut source = base.mount_point.clone();
     let mut storages = vec![base];
@@ -307,6 +314,25 @@ mod tests {
             .clone()
             .unwrap()
             .contains(&"bind".to_string()));
+    }
+
+    #[test]
+    fn test_check_and_grow() {
+        let asked = |fs_type: &str, options: &[&str]| {
+            let base = Storage {
+                fs_type: fs_type.to_string(),
+                options: options.iter().map(|o| o.to_string()).collect(),
+                ..Default::default()
+            };
+            let (storages, _) = shared_mount(base, "vol-1", &mount(&["ro"]), &info(&[])).unwrap();
+            storages[0]
+                .driver_options
+                .iter()
+                .any(|o| o == KATA_BLOCK_VOLUME_CHECK_AND_GROW_FS)
+        };
+        assert!(asked("ext4", &["noatime"]));
+        assert!(!asked("ext4", &["ro"]));
+        assert!(!asked("xfs", &[]));
     }
 
     #[test]

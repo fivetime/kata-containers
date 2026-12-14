@@ -44,6 +44,10 @@ pub const KATA_VOLUME_OVERLAYFS_CREATE_DIR: &str =
 /// Key to request filesystem creation for a fresh block volume.
 pub const KATA_BLOCK_VOLUME_CREATE_FS: &str = "create_filesystem";
 
+/// Key to request that the ext4 filesystem of a volume is checked before it is mounted, and
+/// grown to the size of its device afterwards.
+pub const KATA_BLOCK_VOLUME_CHECK_AND_GROW_FS: &str = "check_and_grow_filesystem";
+
 /// KATA_VOLUME_SUB_PATH is the storage driver option naming the directory or file inside a
 /// volume that is to be mounted, relative to the volume's root.
 pub const KATA_VOLUME_SUB_PATH: &str = "sub_path";

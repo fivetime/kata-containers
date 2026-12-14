@@ -7,7 +7,7 @@
 
 use std::fs::{self, File};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::Path;
 use std::time::Duration;
 
@@ -27,6 +27,38 @@ fn device_size(sys_dir: &str) -> Result<u64> {
     let sectors = fs::read_to_string(format!("{sys_dir}/size"))
         .with_context(|| format!("read the size of {sys_dir}"))?;
     Ok(sectors.trim().parse::<u64>().context("parse sectors")? * 512)
+}
+
+/// The size in bytes the superblock of an ext4 filesystem gives.
+fn ext4_size(device: &Path) -> Result<u64> {
+    // struct ext4_super_block, 1024 bytes into the device.
+    let mut sb = [0u8; 1024];
+    File::open(device)
+        .and_then(|f| f.read_exact_at(&mut sb, 1024))
+        .with_context(|| format!("read the superblock of {device:?}"))?;
+    let le32 = |at: usize| u32::from_le_bytes([sb[at], sb[at + 1], sb[at + 2], sb[at + 3]]);
+    const INCOMPAT_64BIT: u32 = 0x80;
+
+    let mut blocks = le32(0x4) as u64;
+    if le32(0x60) & INCOMPAT_64BIT != 0 {
+        blocks |= (le32(0x150) as u64) << 32;
+    }
+    1024u64
+        .checked_shl(le32(0x18))
+        .and_then(|block_size| blocks.checked_mul(block_size))
+        .ok_or_else(|| anyhow!("the superblock of {device:?} makes no sense"))
+}
+
+/// Grow the ext4 filesystem of `device`, mounted at `mount_point`, if the
+/// device is larger. A filesystem that fills its device is left alone: one
+/// that cannot be grown is no reason to refuse it then.
+pub async fn grow_to_device(mount_point: &Path, device: &Path) -> Result<()> {
+    let rdev = fs::metadata(device)?.rdev();
+    let available = device_size(&format!("/sys/dev/block/{}:{}", major(rdev), minor(rdev)))?;
+    if ext4_size(device)? >= available {
+        return Ok(());
+    }
+    grow_filesystem(mount_point, available).await
 }
 
 /// Grow the filesystem mounted at `mount_point` to the size of its device.
