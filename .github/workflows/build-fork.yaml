@@ -7,6 +7,9 @@ on:
   push:
     branches:
       - 'fivetime-*'
+    # Builds nothing of what that workflow packs: run it by hand instead.
+    paths-ignore:
+      - '.github/workflows/build-kata-deploy.yaml'
   workflow_dispatch:
 
 permissions: {}

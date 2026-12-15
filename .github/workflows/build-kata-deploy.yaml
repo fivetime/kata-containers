@@ -1,0 +1,215 @@
+# Builds the kata-deploy image this deployment installs: upstream's
+# kata-deploy image of the release this branch is based on, with the files
+# this fork changes swapped into its component tarballs. Not an upstream
+# workflow; it exists only in this fork.
+#
+# What is swapped, and from where:
+#   shim-v2-rust     the runtime-rs shim        fork release (build-fork.yaml)
+#   rootfs-image     the guest image            fork release
+#   kernel           the guest kernel           fork release
+#   kernel-dragonball-experimental
+#                    Dragonball's guest kernel  fork release
+#   cloud-hypervisor the VMM                    fivetime/cloud-hypervisor release
+# Everything else, the Go shim, QEMU, virtiofsd and every configuration
+# included, is upstream's, unchanged.
+name: fork | build the kata-deploy image
+
+on:
+  workflow_dispatch:
+    inputs:
+      kata_release:
+        description: Release of this fork to take the shim, guest image and kernels from
+        required: true
+        type: string
+      ch_release:
+        description: Release of fivetime/cloud-hypervisor to take the VMM from
+        required: true
+        type: string
+      push:
+        description: Push the image to ghcr.io
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: build-kata-deploy-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/kata-deploy
+  KATA_RELEASE: ${{ inputs.kata_release }}
+  CH_RELEASE: ${{ inputs.ch_release }}
+
+jobs:
+  build:
+    name: build and publish
+    if: ${{ github.repository == 'fivetime/kata-containers' }}
+    runs-on: self-hosted
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Record what this build is
+        id: what
+        run: |
+          set -eu
+          version=$(cat VERSION)
+          case "$KATA_RELEASE" in
+            "fivetime-${version}-"*) ;;
+            *) echo "::error::$KATA_RELEASE is not a release of $version"; exit 1 ;;
+          esac
+          commit=${KATA_RELEASE##*-}
+          ch=${CH_RELEASE##*-}
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "tag=${version}-fivetime-${commit}-ch-${ch}" >> "$GITHUB_OUTPUT"
+          echo "base=quay.io/kata-containers/kata-deploy:${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Download the fork's files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          rm -rf dl && mkdir -p dl/kata dl/ch
+          gh release download "$KATA_RELEASE" -R "${{ github.repository }}" -D dl/kata \
+            -p SHA256SUMS -p containerd-shim-kata-v2 -p kata-containers.img \
+            -p vmlinux -p vmlinuz -p kernel.config \
+            -p vmlinux-dragonball -p vmlinuz-dragonball -p kernel-dragonball.config
+          (cd dl/kata && sha256sum --ignore-missing -c SHA256SUMS)
+          gh release download "$CH_RELEASE" -R "${{ github.repository_owner }}/cloud-hypervisor" -D dl/ch \
+            -p SHA256SUMS -p cloud-hypervisor-static -p ch-remote-static
+          (cd dl/ch && sha256sum --ignore-missing -c SHA256SUMS)
+          # Every file the swap needs must have been checked above.
+          for f in containerd-shim-kata-v2 kata-containers.img vmlinux vmlinuz kernel.config \
+                   vmlinux-dragonball vmlinuz-dragonball kernel-dragonball.config; do
+            grep -q " \*\?$f\$" dl/kata/SHA256SUMS || { echo "::error::$f is not in SHA256SUMS"; exit 1; }
+          done
+          for f in cloud-hypervisor-static ch-remote-static; do
+            grep -q " \*\?$f\$" dl/ch/SHA256SUMS || { echo "::error::$f is not in SHA256SUMS"; exit 1; }
+          done
+          chmod 0755 dl/kata/containerd-shim-kata-v2 dl/ch/*-static
+          dl/kata/containerd-shim-kata-v2 --version
+          dl/kata/containerd-shim-kata-v2 --version | grep -q "${KATA_RELEASE##*-}" ||
+            { echo "::error::the shim is not of $KATA_RELEASE"; exit 1; }
+          dl/ch/cloud-hypervisor-static --version
+
+      - name: Take the release's tarballs
+        run: |
+          set -eu
+          base="${{ steps.what.outputs.base }}"
+          docker pull -q "$base"
+          id=$(docker create "$base")
+          rm -rf orig && mkdir -p orig
+          for c in shim-v2-rust rootfs-image kernel kernel-dragonball-experimental cloud-hypervisor; do
+            docker cp "$id:/opt/kata-artifacts/tarballs/kata-static-$c.tar.zst" orig/
+          done
+          docker rm "$id"
+          ls -l orig
+
+      # Runs as root in a container: the tarballs keep root ownership and
+      # modes. The script fails on any file it expects and does not find.
+      - name: Swap the files into the tarballs
+        run: |
+          cat > swap.sh <<'EOF'
+          set -eu
+          apk add --no-cache zstd tar >/dev/null
+          K=/w/dl/kata C=/w/dl/ch S=opt/kata/share/kata-containers
+          rm -rf /w/tree /w/tarballs && mkdir -p /w/tarballs
+          unpack() { mkdir -p "/w/tree/$1"; zstd -dc "/w/orig/kata-static-$1.tar.zst" | tar -xpf - -C "/w/tree/$1"; }
+          pack() {
+            tar -C "/w/tree/$1" --owner=0 --group=0 --numeric-owner -cf - . |
+              zstd -19 -T0 -q -o "/w/tarballs/kata-static-$1.tar.zst"
+          }
+          # put SRC DST: DST must exist in the tree already.
+          put() { test -f "$2" || { echo "$2 is not in the release" >&2; exit 1; }; install -m "$3" "$1" "$2"; }
+
+          unpack shim-v2-rust
+          put $K/containerd-shim-kata-v2 /w/tree/shim-v2-rust/opt/kata/runtime-rs/bin/containerd-shim-kata-v2 0755
+          pack shim-v2-rust
+
+          unpack cloud-hypervisor
+          put $C/cloud-hypervisor-static /w/tree/cloud-hypervisor/opt/kata/bin/cloud-hypervisor 0755
+          if [ -f /w/tree/cloud-hypervisor/opt/kata/bin/ch-remote ]; then
+            put $C/ch-remote-static /w/tree/cloud-hypervisor/opt/kata/bin/ch-remote 0755
+          fi
+          pack cloud-hypervisor
+
+          # The image kata-containers.img points to; the other images of the
+          # tarball, which no configuration used here names, keep upstream's.
+          unpack rootfs-image
+          d=/w/tree/rootfs-image/$S
+          img=$(readlink "$d/kata-containers.img")
+          put $K/kata-containers.img "$d/$img" 0644
+          pack rootfs-image
+
+          # The kernels: the files the .container links point to are
+          # replaced by the fork's under the fork's own names, so that a file
+          # name never says a version it is not.
+          kernel() {
+            c=$1 suffix=$2 tag=$3 src=$4 cfg=$5
+            unpack "$c"
+            d=/w/tree/$c/$S
+            for kind in vmlinux vmlinuz; do
+              link="$d/$kind$suffix.container"
+              old=$(readlink "$link") || { echo "$link is not a link" >&2; exit 1; }
+              ver=${old#"$kind"-}
+              rm -f "$d/$old" "$d/config-$ver" "$d/System.map-$ver"
+              install -m 0644 "$src/$kind$tag" "$d/$kind-fivetime$suffix"
+              ln -sfn "$kind-fivetime$suffix" "$link"
+            done
+            install -m 0644 "$src/$cfg" "$d/config-fivetime$suffix"
+            ls -l "$d"
+            pack "$c"
+          }
+          kernel kernel "" "" $K kernel.config
+          kernel kernel-dragonball-experimental "-dragonball-experimental" "-dragonball" $K kernel-dragonball.config
+          ls -l /w/tarballs
+          EOF
+          docker run --rm -v "$PWD:/w" alpine:3.22 sh -e /w/swap.sh
+          for c in shim-v2-rust rootfs-image cloud-hypervisor; do
+            diff <(zstd -dc "orig/kata-static-$c.tar.zst" | tar -tf - | sort) \
+                 <(zstd -dc "tarballs/kata-static-$c.tar.zst" | tar -tf - | sort)
+          done
+
+      - name: Build the image
+        run: |
+          set -eu
+          cat > Dockerfile.fivetime <<EOF
+          FROM ${{ steps.what.outputs.base }}
+          COPY tarballs/ /opt/kata-artifacts/tarballs/
+          EOF
+          docker build -f Dockerfile.fivetime \
+            --label org.opencontainers.image.source=https://github.com/${{ github.repository }} \
+            --label org.opencontainers.image.revision=${{ github.sha }} \
+            --label org.opencontainers.image.base.name=${{ steps.what.outputs.base }} \
+            --label io.fivetime.kata-release=$KATA_RELEASE \
+            --label io.fivetime.ch-release=$CH_RELEASE \
+            -t "${IMAGE}:${{ steps.what.outputs.tag }}" .
+
+      - name: Push the image
+        if: ${{ inputs.push }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          echo "$GH_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker push "${IMAGE}:${{ steps.what.outputs.tag }}"
+          digest=$(docker inspect --format '{{index .RepoDigests 0}}' "${IMAGE}:${{ steps.what.outputs.tag }}")
+          {
+            echo "### kata-deploy image"
+            echo
+            echo "\`${IMAGE}:${{ steps.what.outputs.tag }}\`"
+            echo
+            echo "\`$digest\`"
+            echo
+            echo "Base \`${{ steps.what.outputs.base }}\` with the shim, guest image and kernels of \`$KATA_RELEASE\` and Cloud Hypervisor \`$CH_RELEASE\`."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Clean up
+        if: always()
+        run: |
+          docker run --rm -v "$PWD:/w" alpine:3.22 rm -rf /w/tree /w/tarballs /w/orig /w/dl /w/swap.sh || true
+          docker rmi "${IMAGE}:${{ steps.what.outputs.tag }}" 2>/dev/null || true
