@@ -62,6 +62,27 @@ pub struct Container {
     termination_log_copied: AtomicBool,
     /// For the sandbox to stop the VM.
     pub(super) guest_overdue: CancellationToken,
+    /// What the guest last said of the container's use, for when it cannot
+    /// be asked (see stats).
+    last_stats: std::sync::Mutex<Option<agent::StatsContainerResponse>>,
+}
+
+/// The stats the guest gives, kept as the last ones; for a container that has
+/// ended (`exited`) the last ones without asking. The agent holds the sandbox
+/// while the guest releases such a container -- writes back what it left on
+/// its volumes, minutes with a slow one -- and every request would wait out
+/// its deadline. Nothing runs in it any more.
+async fn stats_or_last<T: Clone>(
+    exited: bool,
+    last: &std::sync::Mutex<Option<T>>,
+    ask: impl std::future::Future<Output = Result<T>>,
+) -> Result<Option<T>> {
+    if exited {
+        return Ok(last.lock().unwrap().clone());
+    }
+    let stats = ask.await?;
+    *last.lock().unwrap() = Some(stats.clone());
+    Ok(Some(stats))
 }
 
 fn process_uses_passfd_io(inner: &ContainerInner, process: &ContainerProcess) -> Result<bool> {
@@ -122,6 +143,7 @@ impl Container {
             passfd_listener_addr,
             termination_log_copied: AtomicBool::new(false),
             guest_overdue,
+            last_stats: std::sync::Mutex::new(None),
         })
     }
 
@@ -883,12 +905,13 @@ impl Container {
     }
 
     pub async fn stats(&self) -> Result<Option<agent::StatsContainerResponse>> {
-        let stats_resp = self
-            .agent
-            .stats_container(self.container_id.clone().into())
-            .await
-            .context("agent stats container")?;
-        Ok(Some(stats_resp))
+        stats_or_last(
+            self.init_state.has_exited(),
+            &self.last_stats,
+            self.agent.stats_container(self.container_id.clone().into()),
+        )
+        .await
+        .context("agent stats container")
     }
 
     pub async fn update(&self, resources: &LinuxResources) -> Result<()> {
@@ -1786,6 +1809,37 @@ fn migrated_in_as(spec: &oci::Spec) -> Result<Option<hypervisor::migration::Migr
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn an_ended_container_has_its_last_stats_without_the_guest() {
+        use super::stats_or_last;
+        let last = std::sync::Mutex::new(None);
+        assert_eq!(
+            stats_or_last(true, &last, async {
+                panic!("asked") as anyhow::Result<u32>
+            })
+            .await
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            stats_or_last(false, &last, async { Ok(5) }).await.unwrap(),
+            Some(5)
+        );
+        assert!(
+            stats_or_last(false, &last, async { Err(anyhow!("timed out")) })
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            stats_or_last(true, &last, async {
+                panic!("asked") as anyhow::Result<u32>
+            })
+            .await
+            .unwrap(),
+            Some(5)
+        );
+    }
+
     use super::amend_spec;
     use super::is_pid_namespace_enabled;
     use super::*;

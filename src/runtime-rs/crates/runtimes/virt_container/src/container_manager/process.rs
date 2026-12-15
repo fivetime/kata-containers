@@ -120,9 +120,15 @@ pub struct StateReader {
     info: ProcessStateInfo,
     status: Arc<RwLock<ProcessStatus>>,
     exit_status: Arc<RwLock<ProcessExitStatus>>,
+    exited: Arc<AtomicBool>,
 }
 
 impl StateReader {
+    /// See Process::has_exited.
+    pub fn has_exited(&self) -> bool {
+        self.exited.load(Ordering::SeqCst)
+    }
+
     pub async fn state(&self) -> ProcessStateInfo {
         let exit_status = self.exit_status.read().await;
         ProcessStateInfo {
@@ -514,6 +520,7 @@ impl Process {
             },
             status: self.status.clone(),
             exit_status: self.exit_status.clone(),
+            exited: self.exited.clone(),
         }
     }
 
