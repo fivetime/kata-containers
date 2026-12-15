@@ -162,6 +162,14 @@ impl TokenBucket {
         // `processed_capacity` and `processed_refill_time` are the result of simplifying above
         // fraction formula with their greatest-common-factor.
         let tokens = (time_delta * self.processed_capacity) / self.processed_refill_time;
+        // A full bucket gains nothing: the clock starts again when it is full.
+        // Otherwise the time it spent full was paid out once it had been
+        // emptied, and a device idle for a while got two buckets at once.
+        if self.budget + tokens >= self.size {
+            self.budget = self.size;
+            self.last_update = Instant::now();
+            return;
+        }
         // openstack-nova-kata ADR-051: only the time that made the tokens is
         // spent, as Firecracker does. Restarting the clock at every call lost
         // the rest: a bucket that gains less than a token in the 10 ms of the
@@ -195,10 +203,10 @@ impl TokenBucket {
             }
         }
 
+        // Refilled first, so that a bucket that has been full restarts its
+        // clock before it is emptied (see auto_replenish).
+        self.auto_replenish();
         if tokens > self.budget {
-            // Hit the bucket bottom, let's auto-replenish and try again.
-            self.auto_replenish();
-
             // This operation requests a bandwidth higher than the bucket size
             if tokens > self.size {
                 error!(
@@ -708,6 +716,18 @@ mod tests {
         assert_eq!(ops.initial_one_time_burst(), 1004);
         assert_eq!(ops.refill_time_ms(), 1005);
         assert_eq!(ops.budget(), 1003);
+    }
+
+    #[test]
+    fn test_token_bucket_idle_gives_one_bucket() {
+        // 1000 tokens a second; idle for 5 s with the bucket full.
+        let mut tb = TokenBucket::new(1000, 0, 1000);
+        tb.last_update -= Duration::from_secs(5);
+        assert_eq!(tb.reduce(1000), BucketReduction::Success);
+        // Emptied: what the idle time made was already in it.
+        assert_eq!(tb.reduce(500), BucketReduction::Failure);
+        std::thread::sleep(Duration::from_millis(600));
+        assert_eq!(tb.reduce(500), BucketReduction::Success);
     }
 
     #[test]
