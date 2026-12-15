@@ -5,6 +5,7 @@
 //
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use std::{fs::File, os::unix::fs::OpenOptionsExt, sync::Arc};
 
@@ -74,6 +75,10 @@ pub struct Process {
     pub height: u32,
     pub width: u32,
     pub status: Arc<RwLock<ProcessStatus>>,
+    // Set once the guest has reported the process's end, which for a
+    // container comes before the guest lets go of it (release_guest) and so
+    // before `status` says Stopped.
+    exited: Arc<AtomicBool>,
 
     pub exit_status: Arc<RwLock<ProcessExitStatus>>,
     pub exit_watcher_rx: Option<watch::Receiver<bool>>,
@@ -156,11 +161,23 @@ impl Process {
             height: 0,
             width: 0,
             status: Arc::new(RwLock::new(ProcessStatus::Created)),
+            exited: Arc::new(AtomicBool::new(false)),
             exit_status: Arc::new(RwLock::new(ProcessExitStatus::new())),
             exit_watcher_rx: Some(receiver),
             exit_watcher_tx: Some(sender),
             passfd_io: None,
         }
+    }
+
+    /// Whether the guest has reported this process's end, even if its
+    /// container is still being released.
+    pub fn has_exited(&self) -> bool {
+        self.exited.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_exited(&self) {
+        self.exited.store(true, Ordering::SeqCst);
     }
 
     pub fn pre_fifos_open(&mut self) -> Result<()> {
@@ -230,6 +247,7 @@ impl Process {
         let exit_status = self.exit_status.clone();
         let exit_notifier = self.exit_watcher_tx.take();
         let status = self.status.clone();
+        let exited = self.exited.clone();
 
         tokio::spawn(async move {
             let req = agent::WaitProcessRequest {
@@ -252,6 +270,7 @@ impl Process {
                 }
             };
 
+            exited.store(true, Ordering::SeqCst);
             release_guest(&containers, &agent, &process, &logger).await;
 
             let containers = containers.read().await;
@@ -409,6 +428,7 @@ impl Process {
         let exit_status = self.exit_status.clone();
         let exit_notifier = self.exit_watcher_tx.take();
         let status = self.status.clone();
+        let exited = self.exited.clone();
 
         tokio::spawn(async move {
             // wait on all of the container's io stream terminated
@@ -440,6 +460,7 @@ impl Process {
                 }
             };
 
+            exited.store(true, Ordering::SeqCst);
             release_guest(&containers, &agent, &process, &logger).await;
 
             let containers = containers.read().await;

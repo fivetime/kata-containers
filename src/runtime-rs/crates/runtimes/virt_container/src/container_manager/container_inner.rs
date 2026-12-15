@@ -89,6 +89,14 @@ impl ContainerInner {
     }
 
     pub(crate) async fn start_exec_process(&mut self, process: &ContainerProcess) -> Result<()> {
+        // The agent would hold it until the release is over, minutes with a
+        // slow volume, and then fail it.
+        if self.init_process.has_exited() {
+            return Err(anyhow!(
+                "container {} has exited",
+                process.container_id.container_id
+            ));
+        }
         let exec = self
             .exec_processes
             .get_mut(&process.exec_id)
@@ -337,6 +345,14 @@ impl ContainerInner {
         if self.check_state(vec![ProcessStatus::Stopped]).await.is_ok() {
             return Ok(());
         }
+        // Its init has ended and with it every process of the container; the
+        // guest is still writing back what the container left on its volumes
+        // and holds the sandbox for it, so a signal would wait for that, up to
+        // the limit, and the caller would take the container for one that
+        // does not end.
+        if self.init_process.has_exited() {
+            return Ok(());
+        }
 
         let mut process_id: agent::ContainerProcessID = process.clone().into();
         if all {
@@ -480,6 +496,7 @@ mod tests {
     #[derive(Default)]
     struct FakeAgent {
         removed: AtomicUsize,
+        signals: AtomicUsize,
         remove_failures: usize,
         remove_timeouts: usize,
     }
@@ -533,6 +550,7 @@ mod tests {
             Ok(agent::Empty::new())
         }
         async fn signal_process(&self, _: agent::SignalProcessRequest) -> Result<agent::Empty> {
+            self.signals.fetch_add(1, Ordering::SeqCst);
             Ok(agent::Empty::new())
         }
 
@@ -900,6 +918,24 @@ mod tests {
         assert_eq!(volume.cleanups(), 1);
         assert_eq!(rootfs.cleanups(), 1);
         assert_eq!(agent.removed.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn an_ended_container_being_released_is_not_sent_to_the_guest() {
+        let agent = Arc::new(FakeAgent::default());
+        let (mut inner, process) = new_container(agent.clone()).await;
+        inner.signal_process(&process, 15, false).await.unwrap();
+        assert_eq!(agent.signals.load(Ordering::SeqCst), 1);
+
+        // Ended, still being released: status still says Running.
+        inner.init_process.set_exited();
+        for signal in [15, 9, 3] {
+            inner.signal_process(&process, signal, true).await.unwrap();
+        }
+        assert_eq!(agent.signals.load(Ordering::SeqCst), 1);
+        // The fake agent's exec_process panics: it must not be asked.
+        let exec = ContainerProcess::new(CID, "exec").unwrap();
+        assert!(inner.start_exec_process(&exec).await.is_err());
     }
 
     #[tokio::test]
