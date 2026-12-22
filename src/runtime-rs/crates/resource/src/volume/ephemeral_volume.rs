@@ -74,7 +74,10 @@ impl EphemeralVolume {
         // The kubelet sizes the tmpfs on the host, where nothing is written:
         // the volume the container writes to is the one in the guest.
         let host_memory = sysinfo().map(|info| info.ram_total()).unwrap_or(0);
-        dir_options.extend(guest_size_option(host_tmpfs_size(Path::new(source)), host_memory));
+        dir_options.extend(guest_size_option(
+            host_tmpfs_size(Path::new(source)),
+            host_memory,
+        ));
 
         let file_name = Path::new(source)
             .file_name()
