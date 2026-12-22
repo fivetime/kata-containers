@@ -991,10 +991,16 @@ lazy_static! {
     };
 }
 
+// What runc gives a device whose spec has no file mode.
+const DEFAULT_DEVICE_MODE: u32 = 0o666;
+
+/// The mode of a device whose spec has none: that of the guest's own node at
+/// the path, and runc's default where the guest has no such node, as for a
+/// volume the container has under a name of its own.
 fn permissions_from_path(path: &Path) -> Result<u32> {
     match fs::metadata(path) {
         Ok(metadata) => Ok(metadata.permissions().mode()),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(0),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(DEFAULT_DEVICE_MODE),
         Err(e) => Err(e.into()),
     }
 }
@@ -1649,6 +1655,19 @@ mod tests {
         // clear test device node
         let ret = remove_file(path);
         assert!(ret.is_ok(), "Should pass, Got: {:?}", ret);
+    }
+
+    #[test]
+    fn test_permissions_from_path() {
+        let dir = tempdir().unwrap();
+
+        let missing = dir.path().join("volume");
+        assert_eq!(permissions_from_path(&missing).unwrap(), 0o666);
+
+        let node = dir.path().join("node");
+        File::create(&node).unwrap();
+        fs::set_permissions(&node, fs::Permissions::from_mode(0o640)).unwrap();
+        assert_eq!(permissions_from_path(&node).unwrap() & 0o7777, 0o640);
     }
 
     #[test]
