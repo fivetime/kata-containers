@@ -12,9 +12,33 @@ use async_trait::async_trait;
 use hypervisor::device::device_manager::DeviceManager;
 use kata_sys_util::mount::{get_mount_path, get_mount_type};
 use kata_types::mount::{kata_guest_sandbox_dir, KATA_EPHEMERAL_VOLUME_TYPE};
-use nix::sys::stat::stat;
+use nix::sys::{
+    stat::stat,
+    statfs::{statfs, TMPFS_MAGIC},
+    sysinfo::sysinfo,
+};
 use oci_spec::runtime as oci;
 use tokio::sync::RwLock;
+
+/// The size of the tmpfs mounted at `source`, in bytes: what the kubelet
+/// made of the volume's sizeLimit and of the pod's memory limit.
+fn host_tmpfs_size(source: &Path) -> Option<u64> {
+    let fs = statfs(source).ok()?;
+    if fs.filesystem_type() != TMPFS_MAGIC {
+        return None;
+    }
+
+    (fs.blocks() as u64).checked_mul(fs.block_size() as u64)
+}
+
+/// The size option for the volume in the guest. A volume nobody limited has
+/// the node's allocatable memory as its size on the host; that one is left
+/// to the guest's default, half of its memory, as is a host without a size.
+fn guest_size_option(host_size: Option<u64>, host_memory: u64) -> Option<String> {
+    host_size
+        .filter(|size| *size > 0 && *size < host_memory / 2)
+        .map(|size| format!("size={size}"))
+}
 
 #[derive(Debug)]
 pub(crate) struct EphemeralVolume {
@@ -41,11 +65,16 @@ impl EphemeralVolume {
         // if volume's gid isn't root group(default group), this means there's
         // an specific fsGroup is set on this local volume, then it should pass
         // to guest.
-        let dir_options = if file_stat.st_gid != 0 {
+        let mut dir_options = if file_stat.st_gid != 0 {
             vec![format!("fsgid={}", file_stat.st_gid)]
         } else {
             vec![]
         };
+
+        // The kubelet sizes the tmpfs on the host, where nothing is written:
+        // the volume the container writes to is the one in the guest.
+        let host_memory = sysinfo().map(|info| info.ram_total()).unwrap_or(0);
+        dir_options.extend(guest_size_option(host_tmpfs_size(Path::new(source)), host_memory));
 
         let file_name = Path::new(source)
             .file_name()
@@ -117,6 +146,38 @@ pub(crate) fn is_ephemeral_volume(m: &oci::Mount) -> bool {
 mod tests {
     use super::*;
     use kata_types::mount::DEFAULT_KATA_GUEST_SANDBOX_DIR;
+
+    #[test]
+    fn test_guest_size_option() {
+        const GIB: u64 = 1 << 30;
+        let host_memory = 64 * GIB;
+
+        assert_eq!(
+            guest_size_option(Some(128 << 20), host_memory),
+            Some("size=134217728".to_string())
+        );
+        assert_eq!(
+            guest_size_option(Some(32 * GIB - 1), host_memory),
+            Some(format!("size={}", 32 * GIB - 1))
+        );
+
+        // What is not a limit: no tmpfs, no size, the node's memory.
+        assert_eq!(guest_size_option(None, host_memory), None);
+        assert_eq!(guest_size_option(Some(0), host_memory), None);
+        assert_eq!(guest_size_option(Some(32 * GIB), host_memory), None);
+        assert_eq!(guest_size_option(Some(60 * GIB), host_memory), None);
+        assert_eq!(guest_size_option(Some(GIB), 0), None);
+    }
+
+    #[test]
+    fn test_host_tmpfs_size_of_a_directory_on_a_disk() {
+        // /var/tmp is on a disk where /tmp may be a tmpfs.
+        let dir = tempfile::tempdir_in("/var/tmp").unwrap();
+        let on_tmpfs = statfs(dir.path()).unwrap().filesystem_type() == TMPFS_MAGIC;
+
+        assert_eq!(host_tmpfs_size(dir.path()).is_some(), on_tmpfs);
+        assert_eq!(host_tmpfs_size(Path::new("/nonexistent/volume")), None);
+    }
 
     #[test]
     fn test_ephemeral_volume_uses_guest_sandbox_path() {
