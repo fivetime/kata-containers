@@ -777,7 +777,12 @@ impl ResourceManagerInner {
         spec: &oci::Spec,
     ) -> Result<Vec<Arc<dyn Volume>>> {
         let capabilities = self.hypervisor.capabilities().await?;
-        let vm_memory_mb = self.hypervisor.hypervisor_config().await.memory_info.default_memory;
+        let vm_memory_mb = self
+            .hypervisor
+            .hypervisor_config()
+            .await
+            .memory_info
+            .default_memory;
         let ctx = crate::volume::VolumeContext {
             share_fs: &self.share_fs,
             d: self.device_manager.as_ref(),
