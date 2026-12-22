@@ -18,6 +18,7 @@ use crate::{
 };
 use anyhow::{anyhow, Context, Result};
 use kata_sys_util::mount::{get_mount_options, get_mount_path};
+use kata_types::mount::SHM_DEVICE;
 use oci_spec::runtime as oci;
 
 use hypervisor::device::DeviceType;
@@ -98,6 +99,13 @@ pub fn get_file_name<P: AsRef<Path>>(src: P) -> Result<String> {
     Ok(file_name)
 }
 
+/// Whether a volume at `dest` is a device node of the container: what is
+/// under /dev is, except /dev/shm, a directory, where a volume is mounted as
+/// at any other path.
+pub(crate) fn is_device_node_destination(dest: &Path) -> bool {
+    get_mount_path(&Some(dest.to_path_buf())).starts_with("/dev") && !dest.starts_with(SHM_DEVICE)
+}
+
 pub(crate) async fn generate_shared_path(
     dest: PathBuf,
     device_id: &str,
@@ -119,7 +127,7 @@ pub(crate) async fn generate_shared_path(
     // read-only bind mount of rw/, so creating directories directly under ro/ would fail with a read-only FS.
     let host_path = do_get_host_path(&mount_name, sid, device_id, true, false);
 
-    if get_mount_path(&Some(dest)).starts_with("/dev") {
+    if is_device_node_destination(&dest) {
         // Nova Kata (ADR-058): a container whose volumes are plugged before
         // its root (a stable device rescue) has no directory here yet.
         if let Some(parent) = std::path::Path::new(&host_path).parent() {
@@ -176,12 +184,7 @@ pub async fn handle_block_volume(
     storage.mount_point = guest_path.clone();
 
     // In some case, dest is device /dev/xxx
-    if m.destination()
-        .clone()
-        .display()
-        .to_string()
-        .starts_with("/dev")
-    {
+    if is_device_node_destination(m.destination()) {
         storage.fs_type = "bind".to_string();
         storage.options.append(&mut get_mount_options(m.options()));
     } else {
@@ -218,6 +221,18 @@ mod tests {
     use super::*;
 
     const GENERATE_SHARED_PATH_TEST_ENV: &str = "KATA_TEST_GENERATE_SHARED_PATH";
+
+    #[test]
+    fn test_is_device_node_destination() {
+        assert!(is_device_node_destination(Path::new("/dev/vdb")));
+        assert!(is_device_node_destination(Path::new("/dev/disk/by-id/a")));
+        assert!(is_device_node_destination(Path::new("/dev/shmem")));
+
+        assert!(!is_device_node_destination(Path::new("/dev/shm")));
+        assert!(!is_device_node_destination(Path::new("/dev/shm/")));
+        assert!(!is_device_node_destination(Path::new("/dev/shm/data")));
+        assert!(!is_device_node_destination(Path::new("/data")));
+    }
 
     #[test]
     fn test_build_bind_mount_options_merges_volume_options() {

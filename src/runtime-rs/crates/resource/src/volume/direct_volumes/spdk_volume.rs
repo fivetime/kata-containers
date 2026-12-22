@@ -15,7 +15,7 @@ use hypervisor::{
     },
     VhostUserConfig, VhostUserType,
 };
-use kata_sys_util::mount::{get_mount_options, get_mount_path, get_mount_type};
+use kata_sys_util::mount::{get_mount_options, get_mount_type};
 use kata_types::mount::DirectVolumeMountInfo;
 use nix::sys::{stat, stat::SFlag};
 use oci_spec::runtime as oci;
@@ -25,7 +25,7 @@ use crate::volume::{
     direct_volumes::{KATA_SPDK_VOLUME_TYPE, KATA_SPOOL_VOLUME_TYPE},
     utils::{
         build_bind_mount_options, filter_block_storage_options, generate_shared_path,
-        DEFAULT_VOLUME_FS_TYPE, KATA_MOUNT_BIND_TYPE,
+        is_device_node_destination, DEFAULT_VOLUME_FS_TYPE, KATA_MOUNT_BIND_TYPE,
     },
     Volume,
 };
@@ -141,7 +141,7 @@ impl SPDKVolume {
             storage.fs_type = DEFAULT_VOLUME_FS_TYPE.to_string();
         }
 
-        if get_mount_path(&Some(m.destination().clone())).starts_with("/dev") {
+        if is_device_node_destination(m.destination()) {
             storage.fs_type = "bind".to_string();
             storage.options.append(&mut get_mount_options(m.options()));
         }
