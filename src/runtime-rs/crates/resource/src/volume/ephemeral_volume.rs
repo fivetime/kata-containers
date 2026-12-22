@@ -12,11 +12,8 @@ use async_trait::async_trait;
 use hypervisor::device::device_manager::DeviceManager;
 use kata_sys_util::mount::{get_mount_path, get_mount_type};
 use kata_types::mount::{kata_guest_sandbox_dir, KATA_EPHEMERAL_VOLUME_TYPE};
-use nix::sys::{
-    stat::stat,
-    statfs::{statfs, TMPFS_MAGIC},
-    sysinfo::sysinfo,
-};
+use nix::sys::stat::stat;
+use nix::sys::statfs::{statfs, TMPFS_MAGIC};
 use oci_spec::runtime as oci;
 use tokio::sync::RwLock;
 
@@ -31,12 +28,15 @@ fn host_tmpfs_size(source: &Path) -> Option<u64> {
     (fs.blocks() as u64).checked_mul(fs.block_size() as u64)
 }
 
-/// The size option for the volume in the guest. A volume nobody limited has
-/// the node's allocatable memory as its size on the host; that one is left
-/// to the guest's default, half of its memory, as is a host without a size.
-fn guest_size_option(host_size: Option<u64>, host_memory: u64) -> Option<String> {
+/// The size option for the volume in the guest, where a tmpfs without one
+/// has half of the memory. Only a size below that is passed: the host's is
+/// the memory limit of the pod and its overhead, or that of the node, where
+/// the volume has no sizeLimit, and each is more than the guest has.
+fn guest_size_option(host_size: Option<u64>, vm_memory_mb: u32) -> Option<String> {
+    let guest_default = (u64::from(vm_memory_mb) << 20) / 2;
+
     host_size
-        .filter(|size| *size > 0 && *size < host_memory / 2)
+        .filter(|size| *size > 0 && *size < guest_default)
         .map(|size| format!("size={size}"))
 }
 
@@ -47,7 +47,7 @@ pub(crate) struct EphemeralVolume {
 }
 
 impl EphemeralVolume {
-    pub(crate) fn new(m: &oci::Mount) -> Result<Self> {
+    pub(crate) fn new(m: &oci::Mount, vm_memory_mb: u32) -> Result<Self> {
         if m.source().is_none() {
             return Err(anyhow!(format!(
                 "got a wrong volume without source: {:?}",
@@ -73,10 +73,9 @@ impl EphemeralVolume {
 
         // The kubelet sizes the tmpfs on the host, where nothing is written:
         // the volume the container writes to is the one in the guest.
-        let host_memory = sysinfo().map(|info| info.ram_total()).unwrap_or(0);
         dir_options.extend(guest_size_option(
             host_tmpfs_size(Path::new(source)),
-            host_memory,
+            vm_memory_mb,
         ));
 
         let file_name = Path::new(source)
@@ -152,24 +151,28 @@ mod tests {
 
     #[test]
     fn test_guest_size_option() {
-        const GIB: u64 = 1 << 30;
-        let host_memory = 64 * GIB;
+        const MIB: u64 = 1 << 20;
 
+        // A sizeLimit of 128Mi in a VM of 512 MiB.
         assert_eq!(
-            guest_size_option(Some(128 << 20), host_memory),
+            guest_size_option(Some(128 * MIB), 512),
             Some("size=134217728".to_string())
         );
         assert_eq!(
-            guest_size_option(Some(32 * GIB - 1), host_memory),
-            Some(format!("size={}", 32 * GIB - 1))
+            guest_size_option(Some(256 * MIB - 1), 512),
+            Some(format!("size={}", 256 * MIB - 1))
         );
 
-        // What is not a limit: no tmpfs, no size, the node's memory.
-        assert_eq!(guest_size_option(None, host_memory), None);
-        assert_eq!(guest_size_option(Some(0), host_memory), None);
-        assert_eq!(guest_size_option(Some(32 * GIB), host_memory), None);
-        assert_eq!(guest_size_option(Some(60 * GIB), host_memory), None);
-        assert_eq!(guest_size_option(Some(GIB), 0), None);
+        // Not below the guest's default: the pod's memory limit and its
+        // overhead, the node's memory, a sizeLimit the guest cannot hold.
+        assert_eq!(guest_size_option(Some(256 * MIB), 512), None);
+        assert_eq!(guest_size_option(Some(642 * MIB), 512), None);
+        assert_eq!(guest_size_option(Some(1 << 40), 512), None);
+
+        // Not a size: no tmpfs, a tmpfs without a size, an unknown VM.
+        assert_eq!(guest_size_option(None, 512), None);
+        assert_eq!(guest_size_option(Some(0), 512), None);
+        assert_eq!(guest_size_option(Some(MIB), 0), None);
     }
 
     #[test]
@@ -188,7 +191,7 @@ mod tests {
         let mut mount = oci::Mount::default();
         mount.set_source(Some(source.path().to_path_buf()));
 
-        let volume = EphemeralVolume::new(&mount).unwrap();
+        let volume = EphemeralVolume::new(&mount, 2048).unwrap();
         let expected = Path::new(DEFAULT_KATA_GUEST_SANDBOX_DIR)
             .join(KATA_EPHEMERAL_VOLUME_TYPE)
             .join(source.path().file_name().unwrap());
