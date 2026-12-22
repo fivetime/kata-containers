@@ -115,9 +115,7 @@ impl VolumeResource {
             let read_only = get_mount_options(m.options()).iter().any(|opt| opt == "ro");
             // A direct volume at /dev/shm is that volume, of its own size, and
             // not the sandbox's shm, as it is at any other path.
-            let volume: Arc<dyn Volume> = if shm_volume::is_shm_volume(m)
-                && !is_direct_volume(m)?
-            {
+            let volume: Arc<dyn Volume> = if shm_volume::is_shm_volume(m) && !is_direct_volume(m)? {
                 Arc::new(
                     shm_volume::ShmVolume::new(m)
                         .with_context(|| format!("new shm volume {m:?}"))?,
