@@ -53,9 +53,16 @@ impl Volume for ShmVolume {
     }
 }
 
+/// Whether the container gets the sandbox's shm as its /dev/shm.
+///
+/// A tmpfs is the container's own: it is mounted in the guest as the spec
+/// has it, with its size. That is what `docker run --shm-size` asks for.
 pub(crate) fn is_shm_volume(m: &oci::Mount) -> bool {
+    let mount_type = get_mount_type(m);
+
     get_mount_path(&Some(m.destination().clone())).as_str() == SHM_DEVICE
-        && get_mount_type(m).as_str() != KATA_EPHEMERAL_VOLUME_TYPE
+        && mount_type.as_str() != KATA_EPHEMERAL_VOLUME_TYPE
+        && mount_type.as_str() != "tmpfs"
 }
 
 #[cfg(test)]
@@ -75,5 +82,34 @@ mod tests {
             mounts[0].source(),
             &Some(PathBuf::from(DEFAULT_KATA_GUEST_SANDBOX_DIR).join(SHM_DIR))
         );
+    }
+
+    fn shm_mount(mount_type: Option<&str>, source: &str) -> oci::Mount {
+        let mut mount = oci::Mount::default();
+        mount.set_destination(PathBuf::from(SHM_DEVICE));
+        mount.set_typ(mount_type.map(String::from));
+        mount.set_source(Some(PathBuf::from(source)));
+        mount
+    }
+
+    #[test]
+    fn test_is_shm_volume() {
+        // What a CRI runtime gives every container of a sandbox.
+        assert!(is_shm_volume(&shm_mount(Some("bind"), "/run/sandbox/shm")));
+        assert!(is_shm_volume(&shm_mount(None, "/run/sandbox/shm")));
+
+        // The container's own, of the size it asked for.
+        let mut own = shm_mount(Some("tmpfs"), "shm");
+        own.set_options(Some(vec!["size=134217728".to_string()]));
+        assert!(!is_shm_volume(&own));
+
+        assert!(!is_shm_volume(&shm_mount(
+            Some(KATA_EPHEMERAL_VOLUME_TYPE),
+            "/run/sandbox/shm"
+        )));
+
+        let mut elsewhere = shm_mount(Some("bind"), "/run/sandbox/shm");
+        elsewhere.set_destination(PathBuf::from("/dev/shm2"));
+        assert!(!is_shm_volume(&elsewhere));
     }
 }
