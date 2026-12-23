@@ -777,6 +777,12 @@ impl ResourceManagerInner {
         spec: &oci::Spec,
     ) -> Result<Vec<Arc<dyn Volume>>> {
         let capabilities = self.hypervisor.capabilities().await?;
+        let vm_memory_mb = self
+            .hypervisor
+            .hypervisor_config()
+            .await
+            .memory_info
+            .default_memory;
         let ctx = crate::volume::VolumeContext {
             share_fs: &self.share_fs,
             d: self.device_manager.as_ref(),
@@ -786,6 +792,7 @@ impl ResourceManagerInner {
             copy_writable_files: self.toml_config.runtime.copy_writable_files,
             fs_sharing_supported: capabilities.is_fs_sharing_supported(),
             block_device_discard_supported: capabilities.is_block_device_discard_supported(),
+            vm_memory_mb,
         };
         self.volume_resource.handler_volumes(&ctx, cid, spec).await
     }

@@ -43,6 +43,8 @@ pub struct VolumeContext<'a> {
     pub copy_writable_files: bool,
     pub fs_sharing_supported: bool,
     pub block_device_discard_supported: bool,
+    /// The memory the VM is started with, in MiB.
+    pub vm_memory_mb: u32,
 }
 
 #[async_trait]
@@ -122,7 +124,7 @@ impl VolumeResource {
                 )
             } else if ephemeral_volume::is_ephemeral_volume(m) {
                 Arc::new(
-                    ephemeral_volume::EphemeralVolume::new(m)
+                    ephemeral_volume::EphemeralVolume::new(m, ctx.vm_memory_mb)
                         .with_context(|| format!("new ephemeral volume {m:?}"))?,
                 )
             } else if block_emptydir_volume::is_block_emptydir_volume(m, emptydir_mode) {
