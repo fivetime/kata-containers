@@ -110,7 +110,7 @@ jobs:
               cargo clippy --features seccomp --all-targets -- -D warnings
               cargo test --features seccomp --bin kata-agent -- \
                 storage remove_container slow_ grow set_ownership test_is_signal test_sigset test_parse_sigtimedwait
-              cargo test -p rustjail --lib -- test_memswap_limit_value console::tests'
+              cargo test -p rustjail --lib -- test_memswap_limit_value console::tests test_permissions_from_path'
 
       - name: Build
         run: |
