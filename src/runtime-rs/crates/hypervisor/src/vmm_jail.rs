@@ -11,6 +11,7 @@
 //! the few device nodes it opens itself. Disks, taps, vhost devices and
 //! sockets are opened by the shim and handed over as descriptors.
 
+use std::collections::HashMap;
 use std::ffi::CString;
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{self, Read};
@@ -18,6 +19,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
 
 use anyhow::{anyhow, bail, Context, Result};
 use kata_sys_util::fs::open_path;
@@ -546,6 +548,9 @@ pub struct VmmTree {
     mounts: File,
     user: u32,
     disks: PathBuf,
+    /// The files that a disk with a descriptor is made of, by that disk.
+    /// Containers of one image share them.
+    parts: Mutex<HashMap<String, Vec<String>>>,
 }
 
 impl VmmTree {
@@ -563,6 +568,7 @@ impl VmmTree {
             mounts: File::open(&mounts).with_context(|| format!("vmm_jail: open {mounts}"))?,
             user: user.id(),
             disks: disks.to_path_buf(),
+            parts: Mutex::default(),
         })
     }
 
@@ -583,6 +589,11 @@ impl VmmTree {
     /// of the other disks beside it: the one node of a block device, the file
     /// itself for a file.
     pub fn add_disk(&self, path: &str, readonly: bool) -> Result<()> {
+        self.remove_disk(path)?;
+        self.add_disk_node(path, readonly)
+    }
+
+    fn add_disk_node(&self, path: &str, readonly: bool) -> Result<()> {
         let metadata =
             std::fs::metadata(path).with_context(|| format!("vmm_jail: look at {path}"))?;
         let kind = metadata.file_type();
@@ -597,7 +608,7 @@ impl VmmTree {
                 .create(parent)
                 .with_context(|| format!("vmm_jail: make the directory of {path}"))?;
         }
-        self.remove_disk(path)?;
+        self.remove_node(path)?;
         OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -624,9 +635,49 @@ impl VmmTree {
             .with_context(|| format!("vmm_jail: put {path} in its place"))
     }
 
+    /// A disk whose file at `path` only describes it: the VMM opens `parts`
+    /// for what is in it, and only reads them.
+    pub fn add_described_disk<'a>(
+        &self,
+        path: &str,
+        readonly: bool,
+        parts: impl IntoIterator<Item = &'a str>,
+    ) -> Result<()> {
+        self.add_disk(path, readonly)?;
+        self.add_parts(path, parts)
+            .map_err(|error| match self.remove_disk(path) {
+                Ok(()) => error,
+                Err(second) => error.context(format!("then: {second:#}")),
+            })
+    }
+
+    fn add_parts<'a>(&self, path: &str, parts: impl IntoIterator<Item = &'a str>) -> Result<()> {
+        let mut held = self.parts.lock().unwrap();
+        for part in parts {
+            if !held.values().flatten().any(|other| other == part) {
+                self.add_disk_node(part, true)?;
+            }
+            let own = held.entry(path.to_string()).or_default();
+            if !own.iter().any(|other| other == part) {
+                own.push(part.to_string());
+            }
+        }
+        Ok(())
+    }
+
     /// Called before the disk is unmapped: its number may be another
     /// server's disk next.
     pub fn remove_disk(&self, path: &str) -> Result<()> {
+        let mut held = self.parts.lock().unwrap();
+        for part in held.remove(path).unwrap_or_default() {
+            if !held.values().flatten().any(|other| *other == part) {
+                self.remove_node(&part)?;
+            }
+        }
+        self.remove_node(path)
+    }
+
+    fn remove_node(&self, path: &str) -> Result<()> {
         match std::fs::remove_file(self.path(path)?) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => {
                 Err(error).with_context(|| format!("vmm_jail: remove the node of {path}"))
@@ -1145,6 +1196,63 @@ mod tests {
         assert_eq!((root.uid(), root.mode() & 0o777), (0, 0o600));
         assert_eq!(std::fs::read(images.join("root")).unwrap(), b"guest\n");
         assert_eq!(std::fs::read(images.join("other")).unwrap(), b"host\n");
+        vmm.kill().unwrap();
+        vmm.wait().unwrap();
+    }
+
+    #[test]
+    #[serial]
+    fn a_described_disk_brings_its_parts_and_shares_them() {
+        if !can_jail() {
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let file = |name: &str| {
+            let path = directory.path().join(name);
+            std::fs::write(&path, format!("{name}\n")).unwrap();
+            path.to_str().unwrap().to_string()
+        };
+        let [first, second, base, top] = ["first", "second", "base", "top"].map(file);
+        let user = VmmUser::allocate_in(directory.path(), "nova-a", 8).unwrap();
+        let mut jail = jail(directory.path(), &user);
+        jail.keep_open();
+        let script = format!(
+            "while read x; do for f in {first} {second} {base} {top}; do
+             read text <$f && echo $text || echo nothing
+             (echo guest >$f) && echo written || echo kept
+             done; done 2>/dev/null"
+        );
+        let mut command = Command::new("/usr/bin/sh");
+        command.args(["-c", &script]);
+        command.stdin(Stdio::piped()).stdout(Stdio::piped());
+        unsafe { command.pre_exec(move || jail.enter()) };
+        let mut vmm = command.spawn().unwrap();
+        let mut orders = vmm.stdin.take().unwrap();
+        let mut lines = BufReader::new(vmm.stdout.take().unwrap()).lines();
+        let mut ask = || {
+            orders.write_all(b"\n").unwrap();
+            [(); 4].map(|()| {
+                let text = lines.next().unwrap().unwrap();
+                assert_eq!(lines.next().unwrap().unwrap(), "kept");
+                text
+            })
+        };
+        let tree = VmmTree::new_in(directory.path(), vmm.id(), &user).unwrap();
+        // One file may be more than one extent.
+        let parts = [base.as_str(), base.as_str(), top.as_str()];
+        tree.add_described_disk(&first, true, parts).unwrap();
+        assert_eq!(ask(), ["first", "nothing", "base", "top"]);
+        tree.add_described_disk(&second, true, [base.as_str()])
+            .unwrap();
+        tree.remove_disk(&first).unwrap();
+        assert_eq!(ask(), ["nothing", "second", "base", "nothing"]);
+        tree.remove_disk(&second).unwrap();
+        assert_eq!(ask(), ["nothing"; 4]);
+        // What cannot be had leaves nothing behind.
+        assert!(tree
+            .add_described_disk(&first, true, [base.as_str(), "/no/such/layer"])
+            .is_err());
+        assert_eq!(ask(), ["nothing"; 4]);
         vmm.kill().unwrap();
         vmm.wait().unwrap();
     }

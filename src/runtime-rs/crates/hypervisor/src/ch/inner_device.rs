@@ -331,10 +331,6 @@ impl CloudHypervisorInner {
     }
 
     fn make_disk_config(&self, config: &BlockConfigModern) -> Result<DiskConfig> {
-        if let BlockSourceFormat::Vmdk(vmdk) = &config.source {
-            write_vmdk_descriptor(Path::new(&config.path_on_host), vmdk)?;
-        }
-
         let mut disk_config = DiskConfig::try_from(config.clone())?;
 
         disk_config.direct = config
@@ -729,7 +725,7 @@ impl TryFrom<BlockConfigModern> for DiskConfig {
 }
 
 // Write the descriptor text file for a VMDK layout to the specified path
-fn write_vmdk_descriptor(descriptor_path: &Path, vmdk: &VmdkConfig) -> Result<()> {
+pub(crate) fn write_vmdk_descriptor(descriptor_path: &Path, vmdk: &VmdkConfig) -> Result<()> {
     let descriptor = validate_vmdk_layout(vmdk)?
         .render_descriptor_with(|extent| Ok(extent.path_on_host.clone()))?;
 
@@ -946,7 +942,7 @@ mod tests {
         let disk = CloudHypervisorInner::default()
             .make_disk_config(&BlockConfigModern {
                 path_on_host: descriptor.display().to_string(),
-                source: BlockSourceFormat::Vmdk(vmdk),
+                source: BlockSourceFormat::Vmdk(vmdk.clone()),
                 is_readonly: true,
                 ..Default::default()
             })
@@ -955,6 +951,7 @@ mod tests {
         assert_eq!(disk.path, Some(descriptor.clone()));
         assert_eq!(disk.image_type, ImageType::FlatVmdk);
         assert!(disk.backing_files);
+        write_vmdk_descriptor(&descriptor, &vmdk).unwrap();
         let contents = std::fs::read_to_string(&descriptor).unwrap();
         assert!(contents.contains(&format!("RW 1 FLAT \"{}\" 0", first.display())));
         assert!(contents.contains(&format!("RW 2 FLAT \"{}\" 0", second.display())));

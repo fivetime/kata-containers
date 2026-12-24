@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::inner::CloudHypervisorInner;
+use super::inner_device::write_vmdk_descriptor;
 use crate::ch::utils::get_api_socket_path;
 use crate::ch::utils::get_vmm_socket_dir;
 use crate::ch::utils::get_vsock_path;
@@ -14,6 +15,7 @@ use crate::utils::create_dir_all_with_inherit_owner;
 use crate::utils::set_process_credentials;
 use crate::utils::vm_cleanup;
 use crate::utils::{bytes_to_megs, get_jailer_root, get_sandbox_path, megs_to_bytes};
+use crate::virtio_blk_modern::BlockSourceFormat;
 use crate::vmm_jail::{give_tap, VmmJail, VmmTree, VmmUser};
 use crate::MemoryConfig;
 use crate::{VcpuThreadIds, VmmState};
@@ -653,22 +655,30 @@ impl CloudHypervisorInner {
 
     /// The running VMM is let at a device it opens by its name.
     pub(crate) async fn admit(&self, device: &DeviceType) -> Result<()> {
-        let Some(tree) = &self.vmm_tree else {
-            return Ok(());
-        };
-        match device {
-            DeviceType::BlockModern(block) => {
-                let (path, readonly) = {
-                    let config = &block.lock().await.config;
-                    (config.path_on_host.clone(), config.is_readonly)
-                };
-                if !self.is_vm_boot_file(&path) {
-                    tree.add_disk(&path, readonly)?;
-                }
-                Ok(())
+        if let DeviceType::BlockModern(block) = device {
+            let config = block.lock().await.config.clone();
+            let path = &config.path_on_host;
+            let readonly = config.is_readonly;
+            // The tree takes files that are there, so the descriptor is first.
+            if let BlockSourceFormat::Vmdk(vmdk) = &config.source {
+                write_vmdk_descriptor(Path::new(path), vmdk)?;
             }
-            _ => self.give_tap_of(device),
+            let Some(tree) = &self.vmm_tree else {
+                return Ok(());
+            };
+            return match &config.source {
+                BlockSourceFormat::Vmdk(vmdk) => {
+                    let parts = vmdk.extents.iter().map(|part| part.path_on_host.as_str());
+                    tree.add_described_disk(path, readonly, parts)
+                }
+                _ if self.is_vm_boot_file(path) => Ok(()),
+                _ => tree.add_disk(path, readonly),
+            };
         }
+        if self.vmm_tree.is_none() {
+            return Ok(());
+        }
+        self.give_tap_of(device)
     }
 
     async fn cloud_hypervisor_shutdown(&mut self) -> Result<()> {
