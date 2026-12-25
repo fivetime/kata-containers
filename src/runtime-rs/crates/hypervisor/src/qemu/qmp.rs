@@ -1310,6 +1310,13 @@ impl Qmp {
         }
     }
 
+    /// The slot of a device that left its bridge is free again.
+    fn release_pci_bridge_slot(&mut self, device_id: &str) {
+        for devices in self.pci_bridge_devices.values_mut() {
+            devices.retain(|_, id| id != device_id);
+        }
+    }
+
     fn pass_fd(&mut self, fd: RawFd, fdname: &str) -> Result<()> {
         info!(sl!(), "passing fd {:?} as {}", fd, fdname);
 
@@ -1640,9 +1647,7 @@ impl Qmp {
             })
             .map_err(|e| anyhow!("netdev_del for network device {}: {:?}", netdev_id, e))?;
 
-        for devices in self.pci_bridge_devices.values_mut() {
-            devices.retain(|_, id| id != &frontend_id);
-        }
+        self.release_pci_bridge_slot(&frontend_id);
         self.network_macs.remove(&frontend_id);
         if crate::utils::uses_native_ccw_bus() {
             if let Some(subchannel) = self.ccw_subchannel.as_mut() {
@@ -2262,6 +2267,12 @@ impl Qmp {
             self.wait_for_device_deleted(&node_name, DEVICE_DELETED_TIMEOUT)
                 .context("hotunplug_block_device(): waiting for DEVICE_DELETED")?;
 
+            // Nova Kata (ADR-058): the device is off its bridge. A slot kept
+            // here would be skipped by the next hotplug and, the node's name
+            // being used again, given as the device's place to a migration's
+            // destination, whose QEMU then refuses the VM's state.
+            self.release_pci_bridge_slot(&node_name);
+
             // Remove the blockdev backend node.
             self.qmp
                 .execute(&qapi_qmp::blockdev_del {
@@ -2783,6 +2794,63 @@ mod tests {
             }
             writeln!(replies, "{}", &reply[split..]).unwrap();
         }
+    }
+
+    /// A QEMU that lets every device go at once.
+    fn unplugging_qemu(listener: UnixListener) {
+        let (stream, _) = listener.accept().unwrap();
+        let mut replies = stream.try_clone().unwrap();
+        let version = json!({"qemu": {"micro": 0, "minor": 2, "major": 9}, "package": ""});
+        writeln!(
+            replies,
+            "{}",
+            json!({"QMP": {"version": version, "capabilities": []}})
+        )
+        .unwrap();
+        for line in BufReader::new(stream).lines() {
+            let command: Value = serde_json::from_str(&line.unwrap()).unwrap();
+            match command["execute"].as_str().unwrap() {
+                "query-version" => writeln!(replies, "{}", json!({"return": version})),
+                "query-fdsets" => writeln!(replies, "{}", json!({"return": []})),
+                "device_del" => {
+                    writeln!(replies, "{}", json!({"return": {}})).unwrap();
+                    writeln!(
+                        replies,
+                        "{}",
+                        json!({"event": "DEVICE_DELETED",
+                            "data": {"device": command["arguments"]["id"], "path": "/gone"},
+                            "timestamp": {"seconds": 0, "microseconds": 0}})
+                    )
+                }
+                _ => writeln!(replies, "{}", json!({"return": {}})),
+            }
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn an_unplugged_disk_gives_its_bridge_slot_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("qmp.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        thread::spawn(move || unplugging_qemu(listener));
+
+        let mut qmp = Qmp::new(path.to_str().unwrap()).unwrap();
+        let bridge = "pci-bridge-0".to_string();
+        qmp.init_pci_bridges(1);
+        qmp.record_pci_bridge_slot(&bridge, 1, &block_node_name(0));
+        qmp.record_pci_bridge_slot(&bridge, 2, &block_node_name(1));
+
+        qmp.hotunplug_block_device("virtio-blk-pci", 1).unwrap();
+
+        // The slot is free, and the disk plugged again, under the same
+        // name, has one place for a migration's destination: its own.
+        assert_eq!(qmp.find_free_slot().unwrap(), (bridge.clone(), 2));
+        qmp.record_pci_bridge_slot(&bridge, 2, &block_node_name(1));
+        assert_eq!(
+            qmp.migration_block_places(),
+            HashMap::from([(0, (bridge.clone(), 1)), (1, (bridge, 2))])
+        );
     }
 
     #[test]
