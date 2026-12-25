@@ -67,6 +67,7 @@ fn from_hooks(hooks: &Option<Vec<oci::Hook>>) -> &[oci::Hook] {
 }
 
 impl VirtContainerManager {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         sid: &str,
         pid: u32,
