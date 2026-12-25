@@ -8,6 +8,7 @@ use super::inner_device::write_vmdk_descriptor;
 use crate::ch::utils::get_api_socket_path;
 use crate::ch::utils::get_vmm_socket_dir;
 use crate::ch::utils::get_vsock_path;
+use crate::device::driver::vfio_device::DeviceAddress;
 use crate::device::DeviceType;
 use crate::kernel_param::KernelParams;
 use crate::selinux;
@@ -504,7 +505,7 @@ impl CloudHypervisorInner {
         let jail = if is_rootless() {
             None
         } else {
-            let (user, jail) = self.prepare_jail(&path)?;
+            let (user, jail) = self.prepare_jail(&path).await?;
             self.vmm_user = Some(user);
             for device in &self.pending_devices {
                 self.give_tap_of(device)?;
@@ -638,7 +639,7 @@ impl CloudHypervisorInner {
 
     /// What the VMM is on the host (ADR-064): all it opens by a path, but
     /// for the disks, which `admit` adds.
-    fn prepare_jail(&self, program: &Path) -> Result<(VmmUser, VmmJail)> {
+    async fn prepare_jail(&self, program: &Path) -> Result<(VmmUser, VmmJail)> {
         let user = VmmUser::allocate(&self.id)?;
         let root = Path::new(&get_sandbox_path(&self.id)).join("vmm");
         let mut jail = VmmJail::new(&root, &user, &program.to_string_lossy())?;
@@ -658,10 +659,12 @@ impl CloudHypervisorInner {
                     let socket = Path::new(&self.vm_path).join(&share.config.sock_path);
                     jail.add_socket(&socket.to_string_lossy())?;
                 }
-                DeviceType::Vfio(vfio) => {
-                    for host in &vfio.devices {
-                        jail.add_vfio(&format!("{}:{}", host.domain, host.bus_slot_func))?;
-                        pins_memory = true;
+                DeviceType::VfioModern(vfio) => {
+                    for host in &vfio.lock().await.device.devices {
+                        if let DeviceAddress::Pci(address) = &host.addr {
+                            jail.add_vfio(&address.to_string())?;
+                            pins_memory = true;
+                        }
                     }
                 }
                 _ => {}

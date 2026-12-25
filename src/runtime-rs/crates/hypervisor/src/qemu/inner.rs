@@ -5,6 +5,7 @@
 
 use super::cmdline_generator::{boot_network_slot, get_network_device, QemuCmdLine};
 use super::qmp::Qmp;
+use crate::device::driver::vfio_device::DeviceAddress;
 use crate::device::pci_path::PciPath;
 use crate::device::topology::PCIePort;
 use crate::qemu::cmdline_generator::{VfioDeviceConfig, VfioDeviceFdConfig};
@@ -884,7 +885,7 @@ impl QemuInner {
         let jail = if is_rootless() {
             None
         } else {
-            let (user, jail) = self.prepare_jail()?;
+            let (user, jail) = self.prepare_jail().await?;
             self.vmm_user = Some(user);
             Some(std::sync::Arc::new(jail))
         };
@@ -1459,7 +1460,7 @@ impl QemuInner {
     }
 
     /// What QEMU is on the host (ADR-064): all it opens by a path.
-    fn prepare_jail(&self) -> Result<(VmmUser, VmmJail)> {
+    async fn prepare_jail(&self) -> Result<(VmmUser, VmmJail)> {
         let user = VmmUser::allocate(&self.id)?;
         let root = Path::new(&crate::utils::get_sandbox_path(&self.id)).join("vmm");
         let mut jail = VmmJail::new(&root, &user, &self.config.path)?;
@@ -1483,10 +1484,12 @@ impl QemuInner {
         }
         let mut pins_memory = false;
         for device in &self.devices {
-            if let DeviceType::Vfio(vfio) = device {
-                for host in &vfio.devices {
-                    jail.add_vfio(&format!("{}:{}", host.domain, host.bus_slot_func))?;
-                    pins_memory = true;
+            if let DeviceType::VfioModern(vfio) = device {
+                for host in &vfio.lock().await.device.devices {
+                    if let DeviceAddress::Pci(address) = &host.addr {
+                        jail.add_vfio(&address.to_string())?;
+                        pins_memory = true;
+                    }
                 }
             }
         }

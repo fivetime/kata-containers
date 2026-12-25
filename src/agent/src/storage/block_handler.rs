@@ -32,7 +32,6 @@ use crate::device::block_device_handler::{
 };
 use crate::device::nvdimm_device_handler::wait_for_pmem_device;
 use crate::device::scsi_device_handler::get_scsi_device_name;
-use crate::mount::{is_mounted, remove_mounts};
 use crate::storage::{
     common_storage_handler, grow_to_device, mount_rollback_guard, mount_storage, new_device,
     set_ownership, StorageContext, StorageHandler,
@@ -228,6 +227,7 @@ async fn ensure_ext4_filesystem(logger: &Logger, source: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mount::{is_mounted, remove_mounts};
 
     struct TestSecureMountService;
 
