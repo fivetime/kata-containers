@@ -745,6 +745,7 @@ pub(super) fn received_disk(
     info: &ch_config::VmInfo,
     path: &str,
     readonly: bool,
+    bound: &std::collections::HashMap<String, String>,
 ) -> Result<Option<(String, String)>> {
     let disks: Vec<_> = info
         .config
@@ -774,6 +775,15 @@ pub(super) fn received_disk(
         .id
         .clone()
         .ok_or_else(|| anyhow!("volume_update_conflict: the VMM has no name for {}", path))?;
+    // One disk is one device: removing either of two bound to it would
+    // unplug the other's.
+    if bound.values().any(|name| name == &id) {
+        return Err(anyhow!(
+            "volume_update_conflict: the disk {} at {} is another device's",
+            id,
+            path
+        ));
+    }
     // The address is that of the disk's PCI device, the node the disk's
     // own is a part of.
     let bdf = info
@@ -843,6 +853,7 @@ mod tests {
 
     #[test]
     fn a_disk_the_vm_arrived_with_is_found_by_its_path() {
+        let none = std::collections::HashMap::new();
         let info = received(
             &[("/dev/a", "_disk3", false), ("/dev/b", "_disk4", true)],
             &[
@@ -851,25 +862,26 @@ mod tests {
             ],
         );
         assert_eq!(
-            received_disk(&info, "/dev/a", false).unwrap(),
+            received_disk(&info, "/dev/a", false, &none).unwrap(),
             Some(("_disk3".into(), "0000:00:07.0".into()))
         );
         assert_eq!(
-            received_disk(&info, "/dev/b", true).unwrap(),
+            received_disk(&info, "/dev/b", true, &none).unwrap(),
             Some(("_disk4".into(), "0000:00:08.0".into()))
         );
         // A disk the VM has not is one to add.
-        assert_eq!(received_disk(&info, "/dev/c", false).unwrap(), None);
+        assert_eq!(received_disk(&info, "/dev/c", false, &none).unwrap(), None);
     }
 
     #[test]
     fn a_disk_the_vm_arrived_with_is_not_guessed() {
+        let none = std::collections::HashMap::new();
         // Another mode than the volume's.
         let info = received(
             &[("/dev/a", "_disk3", true)],
             &[("_disk3", Some("0000:00:07.0"))],
         );
-        assert!(received_disk(&info, "/dev/a", false).is_err());
+        assert!(received_disk(&info, "/dev/a", false, &none).is_err());
         // Two disks of one path.
         let info = received(
             &[("/dev/a", "_disk3", false), ("/dev/a", "_disk4", false)],
@@ -878,14 +890,25 @@ mod tests {
                 ("_disk4", Some("0000:00:08.0")),
             ],
         );
-        assert!(received_disk(&info, "/dev/a", false).is_err());
+        assert!(received_disk(&info, "/dev/a", false, &none).is_err());
+        // A disk that is another device's already.
+        let info = received(
+            &[("/dev/a", "_disk3", false)],
+            &[("_disk3", Some("0000:00:07.0"))],
+        );
+        let taken = std::collections::HashMap::from([("other".to_string(), "_disk3".to_string())]);
+        assert!(received_disk(&info, "/dev/a", false, &taken).is_err());
+        let free = std::collections::HashMap::from([("other".to_string(), "_disk4".to_string())]);
+        assert!(received_disk(&info, "/dev/a", false, &free)
+            .unwrap()
+            .is_some());
         // No PCI address: the guest's agent could not be told where it is.
         let info = received(&[("/dev/a", "_disk3", false)], &[("_disk3", None)]);
-        assert!(received_disk(&info, "/dev/a", false).is_err());
+        assert!(received_disk(&info, "/dev/a", false, &none).is_err());
         let mut info = received(&[("/dev/a", "_disk3", false)], &[]);
-        assert!(received_disk(&info, "/dev/a", false).is_err());
+        assert!(received_disk(&info, "/dev/a", false, &none).is_err());
         info.device_tree = None;
-        assert!(received_disk(&info, "/dev/a", false).is_err());
+        assert!(received_disk(&info, "/dev/a", false, &none).is_err());
     }
 
     #[test]

@@ -296,10 +296,11 @@ impl CloudHypervisorInner {
         let info = cloud_hypervisor_vm_info(&self.api_socket)
             .await
             .context("read the disks of the VM received")?;
-        let (id, bdf) = match super::migration::received_disk(&info, &path, readonly)? {
-            Some(found) => found,
-            None => return Ok(false),
-        };
+        let (id, bdf) =
+            match super::migration::received_disk(&info, &path, readonly, &self.device_ids)? {
+                Some(found) => found,
+                None => return Ok(false),
+            };
         let pci_path = Self::clh_pci_info_to_path(bdf.as_str())?;
         info!(
             sl!(),

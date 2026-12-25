@@ -1118,7 +1118,9 @@ impl Container {
         // Hypervisor) has the volumes of its creation plan plugged, and
         // none of them was bound when its container was made here, before
         // the VM came. The first request for one, which is the plan's own,
-        // binds it to the VMM's disk as a creation would have.
+        // binds it to the VMM's disk as a creation would have. A detach
+        // comes after it: the caller replays the attach of a volume it has
+        // not confirmed in this container before it asks for anything else.
         if !inner.live_volumes.contains_key(&request.request_id)
             && receives_devices(&self.spec, &*self.resource_manager.config().await)
             && super::live_volume_created::parse_initial(&self.config.container_id, &self.spec)?
@@ -1128,7 +1130,19 @@ impl Container {
             inner
                 .live_volumes
                 .insert(request.request_id.clone(), received.remove(0));
-            self.bind_native_volume(&mut inner, &request).await?;
+            if let Err(error) = self.bind_native_volume(&mut inner, &request).await {
+                // Nothing was plugged: looking for the VMM's disk changes
+                // nothing. Without a volume the record is not kept, and
+                // the request may be made again.
+                if inner
+                    .live_volumes
+                    .get(&request.request_id)
+                    .is_some_and(|record| record.volume.is_none())
+                {
+                    inner.live_volumes.remove(&request.request_id);
+                }
+                return Err(error);
+            }
         }
         if paused {
             super::live_volume::validate_paused_verification(
