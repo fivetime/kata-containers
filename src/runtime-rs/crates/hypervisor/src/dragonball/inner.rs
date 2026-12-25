@@ -6,9 +6,8 @@
 
 use super::vmm_instance::VmmInstance;
 use crate::{
-    device::DeviceType, firecracker::sl, hypervisor_persist::HypervisorState,
-    kernel_param::KernelParams, MemoryConfig, VmmState, DEV_HUGEPAGES, HUGETLBFS, HUGE_SHMEM,
-    HYPERVISOR_DRAGONBALL, SHMEM,
+    device::DeviceType, hypervisor_persist::HypervisorState, kernel_param::KernelParams,
+    MemoryConfig, VmmState, DEV_HUGEPAGES, HUGETLBFS, HUGE_SHMEM, HYPERVISOR_DRAGONBALL, SHMEM,
 };
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
@@ -107,7 +106,8 @@ impl DragonballInner {
                 | CapabilityBits::BlockDeviceDiscardSupport
                 | CapabilityBits::FsSharingSupport
                 | CapabilityBits::HybridVsockSupport
-                | CapabilityBits::GuestMemoryProbe,
+                | CapabilityBits::GuestMemoryProbe
+                | CapabilityBits::NetworkDeviceHotplugSupport,
         );
         DragonballInner {
             id: "".to_string(),
@@ -139,7 +139,10 @@ impl DragonballInner {
             f_reporting: true,
         };
         if let Err(e) = self.vmm_instance.insert_balloon_device(balloon_config) {
-            error!(sl(), "failed to insert f_reporting balloon device: {:?}", e);
+            error!(
+                sl!(),
+                "failed to insert f_reporting balloon device: {:?}", e
+            );
         }
     }
 
@@ -751,6 +754,24 @@ mod tests {
         inner.config.boot_info.kernel = "/kernel-must-not-be-opened".to_string();
 
         inner.configure_boot_source().unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_network_hotplug_is_advertised_for_cold_boot_and_template_restore() {
+        let (tx, _) = mpsc::channel(1);
+        let mut inner = DragonballInner::new(tx);
+        assert!(inner
+            .capabilities()
+            .await
+            .unwrap()
+            .is_network_device_hotplug_supported());
+
+        inner.config.vm_template.boot_from_template = true;
+        assert!(inner
+            .capabilities()
+            .await
+            .unwrap()
+            .is_network_device_hotplug_supported());
     }
 
     #[test]

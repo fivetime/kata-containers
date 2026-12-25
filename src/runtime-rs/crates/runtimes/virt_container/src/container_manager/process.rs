@@ -18,6 +18,7 @@ use common::types::{
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{watch, RwLock};
 use tokio_util::sync::CancellationToken;
+use tracing::{Instrument, Span};
 
 use super::container::Container;
 use super::io::{BinaryLogger, ContainerIo, PassfdIo, ShimIo};
@@ -249,13 +250,15 @@ impl Process {
     ) -> Result<()> {
         let logger = self.logger.clone();
         info!(logger, "start passfd io wait");
+        let wait_span =
+            common::detached_wait_span!("process.wait", &Span::current(), &self.process);
         let process = self.process.clone();
         let exit_status = self.exit_status.clone();
         let exit_notifier = self.exit_watcher_tx.take();
         let status = self.status.clone();
         let exited = self.exited.clone();
 
-        tokio::spawn(async move {
+        let wait_task = async move {
             let req = agent::WaitProcessRequest {
                 process_id: process.clone().into(),
             };
@@ -305,7 +308,8 @@ impl Process {
 
             drop(exit_notifier);
             info!(logger, "end passfd io wait thread");
-        });
+        };
+        tokio::spawn(wait_task.instrument(wait_span));
         Ok(())
     }
 
@@ -430,13 +434,15 @@ impl Process {
     ) -> Result<()> {
         let logger = self.logger.clone();
         info!(logger, "start run io wait");
+        let wait_span =
+            common::detached_wait_span!("process.wait", &Span::current(), &self.process);
         let process = self.process.clone();
         let exit_status = self.exit_status.clone();
         let exit_notifier = self.exit_watcher_tx.take();
         let status = self.status.clone();
         let exited = self.exited.clone();
 
-        tokio::spawn(async move {
+        let wait_task = async move {
             // wait on all of the container's io stream terminated
             info!(logger, "begin wait group io");
             wg.wait().await;
@@ -495,7 +501,8 @@ impl Process {
 
             drop(exit_notifier);
             info!(logger, "end io wait thread");
-        });
+        };
+        tokio::spawn(wait_task.instrument(wait_span));
         Ok(())
     }
 

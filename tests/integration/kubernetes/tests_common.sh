@@ -365,17 +365,33 @@ has_separate_vmm() {
 	[[ "${KATA_HYPERVISOR}" != *dragonball* ]]
 }
 
-# Echo the PID of the Kata shim for the pod with UID $2, on node $1.
+# Echo the PID of the Kata shim for pod $2 in the current namespace, on node $1.
 # Returns non-zero if no matching shim is found.
 #
-# The UID is matched in both cgroup-path forms (dashed for cgroupfs,
-# underscored for systemd) so a shim from another namespace is not selected.
-# The pgrep pattern is bracketed ("[c]ontainerd") so it doesn't also match the
-# `bash -c` wrapper exec_host runs, whose command line contains the pattern.
+# Match the sandbox ID argument rather than the executable's filename or
+# cgroup. This also works with custom runtime_path binaries and lets callers
+# diagnose incorrect cgroup placement without assuming it is correct. The
+# -namespace argument is not matched, as it differs between containerd and
+# CRI-O while the sandbox ID is already unique.
 shim_pid_for_pod() {
-	local node_name="$1" uid_dashed="$2" uid_underscored pid
-	uid_underscored="${uid_dashed//-/_}"
-	pid="$(exec_host "${node_name}" "for p in \$(pgrep -f '[c]ontainerd-shim-kata-v2'); do grep -qE 'pod(${uid_dashed}|${uid_underscored})' /proc/\$p/cgroup 2>/dev/null && echo \$p && break; done; true")"
+	local node_name="$1" pod_name="$2" sandbox_id quoted_sandbox_id query pid
+	sandbox_id="$(get_pod_sandbox_id "${pod_name}")" || return 1
+	[[ -n "${sandbox_id}" ]] || return 1
+	printf -v quoted_sandbox_id '%q' "${sandbox_id}"
+	read -r -d '' query <<'EOF' || true
+for proc in /proc/[0-9]*; do
+    args=()
+    mapfile -d '' -t args 2>/dev/null < "${proc}/cmdline" || continue
+    for ((i = 1; i < ${#args[@]}; i++)); do
+        if [[ "${args[i - 1]}" == -id && "${args[i]}" == "${sandbox_id}" ]]; then
+            echo "${proc##*/}"
+            break 2
+        fi
+    done
+done
+true
+EOF
+	pid="$(exec_host "${node_name}" "sandbox_id=${quoted_sandbox_id}; ${query}")"
 	[[ -n "${pid}" ]] || return 1
 	echo "${pid}"
 }
@@ -397,6 +413,7 @@ expect_sandbox_resources() {
 	local state
 	local disk
 	local src
+	local volume_dir
 	local initdata_image
 
 	sandbox_cleanup_paths=("/run/kata/${sandbox_id}")
@@ -418,8 +435,13 @@ expect_sandbox_resources() {
 	state="$(exec_host "${node_name}" "cat '/run/kata/${sandbox_id}/state.json'")"
 	while IFS=$'\t' read -r disk src; do
 		[[ -n "${disk}" ]] || continue
+		volume_dir="/run/kata-containers/shared/direct-volumes/$(printf '%s' "${src}" | base64 -w0 | tr '+/' '-_')"
+		# Explicitly ensure the direct-volume record mountInfo.json exists.
+		[[ "$(exec_host "${node_name}" \
+			"test -s '${volume_dir}/mountInfo.json' && echo present")" == "present" ]] || \
+			die "No mountInfo.json in ${volume_dir} for block emptyDir ${src}"
 		sandbox_cleanup_paths+=("${disk}")
-		sandbox_cleanup_paths+=("/run/kata-containers/shared/direct-volumes/$(printf '%s' "${src}" | base64 -w0 | tr '+/' '-_')")
+		sandbox_cleanup_paths+=("${volume_dir}")
 	done < <(jq -r '.resource.ephemeral_disks[]? | [.disk_path, .source_path] | @tsv' <<<"${state}")
 
 	# A sandbox configured with initdata, which is how a generated policy
@@ -574,7 +596,7 @@ create_tmp_policy_settings_dir() {
 	cp "${common_settings_dir}/genpolicy-settings.json" "${tmp_settings_dir}"
 	cp "${common_settings_dir}/default-initdata.toml" "${tmp_settings_dir}"
 	if [[ -d "${common_settings_dir}/genpolicy-settings.d" ]]; then
-		cp -r "${common_settings_dir}/genpolicy-settings.d" "${tmp_settings_dir}/"
+		cp -R "${common_settings_dir}/genpolicy-settings.d" "${tmp_settings_dir}/"
 	fi
 
 	echo "${tmp_settings_dir}"
@@ -710,6 +732,28 @@ set_genpolicy_emptydir_type() {
 	jq --arg emptydir_type "${emptydir_type}" \
 		'. + [{"op":"replace","path":"/cluster_config/emptydir_type","value":$emptydir_type}]' \
 		"${overrides_file}" > "${overrides_file}.tmp" && mv "${overrides_file}.tmp" "${overrides_file}"
+}
+
+# Change genpolicy settings to allow placeholders whose value cannot be
+# determined at policy generation time (e.g. "resource-field").
+# Appends a "replace" op per variable to 99-test-overrides.json.
+allow_unsafe_variables_in_policy_settings() {
+	declare -r settings_dir="$1"
+	shift
+	declare -r variables=("$@")
+
+	auto_generate_policy_enabled || return 0
+
+	local drop_in_dir="${settings_dir}/genpolicy-settings.d"
+	mkdir -p "${drop_in_dir}"
+	local overrides_file="${drop_in_dir}/99-test-overrides.json"
+	[[ -f "${overrides_file}" ]] || echo '[]' > "${overrides_file}"
+
+	for variable in "${variables[@]}"; do
+		info "Allowing unsafe variable ${variable} in ${overrides_file}"
+		jq --arg var "${variable}" '. + [{"op":"replace","path":("/allow_unsafe_variables/" + $var),"value":true}]' \
+			"${overrides_file}" > "${overrides_file}.tmp" && mv "${overrides_file}.tmp" "${overrides_file}"
+	done
 }
 
 # Change Rego rules to allow one or more ttrpc requests from the Host to the Guest.

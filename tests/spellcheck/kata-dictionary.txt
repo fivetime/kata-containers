@@ -3,16 +3,19 @@
 # Project-Specific Terms
 devkit
 Dragonball
+envd
 genpolicy
 kata
 katacontainers
 libcontainer
 osbuilder
 rootfs
+rootfses
 shimv2
 SPDK
 upcall
 virtcontainers
+runtimers
 
 # Open source projects
 bootc
@@ -77,6 +80,9 @@ pgpu
 PPCIE
 Quadro
 RCAR
+NVLSM
+fabricmanager
+fmclient
 
 # Storage & Filesystems
 AUFS
@@ -139,6 +145,7 @@ memcg
 nydus
 patchset
 prestart
+sandboxer
 snapshotters
 StratoVirt
 TOCTOU
@@ -146,6 +153,7 @@ unbootable
 userspace
 eBPF
 dwarves
+openvmm
 passthroughfd
 passfd
 sendfd
@@ -176,3 +184,4 @@ ORAS
 chrony
 inotify
 paravirtual
+KRAB

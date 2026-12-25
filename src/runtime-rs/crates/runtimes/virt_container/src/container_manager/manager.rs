@@ -29,6 +29,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::instrument;
 
 use kata_sys_util::{hooks::HookStates, netns::NetnsGuard};
+use kata_types::annotations::KATA_ANNO_CFG_RUNTIME_ENVD;
 
 use crate::container_manager::is_termination_signal;
 use crate::oom::CrioOomNotifier;
@@ -45,6 +46,8 @@ pub struct VirtContainerManager {
     vmm_master_tid: OnceCell<u32>,
     oom_notifier: Arc<CrioOomNotifier>,
     guest_overdue: CancellationToken,
+    sandbox_annotations: HashMap<String, String>,
+    sandbox_files: Vec<&'static str>,
 }
 
 impl std::fmt::Debug for VirtContainerManager {
@@ -72,6 +75,7 @@ impl VirtContainerManager {
         resource_manager: Arc<ResourceManager>,
         oom_notifier: Arc<CrioOomNotifier>,
         guest_overdue: CancellationToken,
+        sandbox_annotations: HashMap<String, String>,
     ) -> Self {
         Self {
             sid: sid.to_string(),
@@ -83,7 +87,14 @@ impl VirtContainerManager {
             vmm_master_tid: OnceCell::new(),
             oom_notifier,
             guest_overdue,
+            sandbox_annotations,
+            sandbox_files: Vec::new(),
         }
+    }
+
+    pub fn with_sandbox_files(mut self, sandbox_files: Vec<&'static str>) -> Self {
+        self.sandbox_files = sandbox_files;
+        self
     }
 
     async fn get_vmm_master_tid(&self) -> Result<u32> {
@@ -96,8 +107,8 @@ impl VirtContainerManager {
 
 #[async_trait]
 impl ContainerManager for VirtContainerManager {
-    #[instrument]
-    async fn create_container(&self, config: ContainerConfig, spec: oci::Spec) -> Result<PID> {
+    #[instrument(skip_all, fields(container_id = %config.container_id))]
+    async fn create_container(&self, config: ContainerConfig, mut spec: oci::Spec) -> Result<PID> {
         let vmm_master_tid = self.get_vmm_master_tid().await?;
 
         let mut container = Container::new(
@@ -137,6 +148,7 @@ impl ContainerManager for VirtContainerManager {
             }
         }
 
+        let mut containers = self.containers.write().await;
         self.oom_notifier
             .track(&config.container_id, &config.bundle, &spec)
             .await;
@@ -153,8 +165,12 @@ impl ContainerManager for VirtContainerManager {
                 .context("admit the disks of the VM that arrives")?;
         }
 
-        let mut containers = self.containers.write().await;
-        if let Err(e) = container.create(spec).await {
+        let envd_request = self
+            .sandbox_annotations
+            .get(KATA_ANNO_CFG_RUNTIME_ENVD)
+            .map(String::as_str);
+        crate::envd::inject_if_enabled(&mut spec, envd_request);
+        if let Err(e) = container.create(spec, &self.sandbox_files).await {
             if let Err(inner_e) = container.cleanup().await {
                 warn!(sl!(), "failed to cleanup container {:?}", inner_e);
             }
@@ -169,7 +185,10 @@ impl ContainerManager for VirtContainerManager {
         })
     }
 
-    #[instrument]
+    #[instrument(
+        skip_all,
+        fields(container_id = %process.container_id(), exec_id = %process.exec_id())
+    )]
     async fn close_process_io(&self, process: &ContainerProcess) -> Result<()> {
         let containers = self.containers.read().await;
         let container_id = &process.container_id.to_string();
@@ -181,7 +200,10 @@ impl ContainerManager for VirtContainerManager {
         Ok(())
     }
 
-    #[instrument]
+    #[instrument(
+        skip_all,
+        fields(container_id = %process.container_id(), exec_id = %process.exec_id())
+    )]
     async fn delete_process(&self, process: &ContainerProcess) -> Result<ProcessStateInfo> {
         let container_id = &process.container_id.container_id;
         match process.process_type {
@@ -247,7 +269,10 @@ impl ContainerManager for VirtContainerManager {
         }
     }
 
-    #[instrument]
+    #[instrument(
+        skip_all,
+        fields(container_id = %req.process.container_id(), exec_id = %req.process.exec_id())
+    )]
     async fn exec_process(&self, req: ExecProcessRequest) -> Result<()> {
         if req.spec_type_url.is_empty() {
             return Err(anyhow!("invalid type url"));
@@ -280,7 +305,10 @@ impl ContainerManager for VirtContainerManager {
         .context("container exec")
     }
 
-    #[instrument]
+    #[instrument(
+        skip_all,
+        fields(container_id = %req.process.container_id(), exec_id = %req.process.exec_id())
+    )]
     async fn kill_process(&self, req: &KillRequest) -> Result<()> {
         let containers = self.containers.read().await;
         let container_id = &req.process.container_id.container_id;
@@ -346,7 +374,10 @@ impl ContainerManager for VirtContainerManager {
             })
     }
 
-    #[instrument]
+    #[instrument(
+        skip_all,
+        fields(container_id = %process.container_id(), exec_id = %process.exec_id())
+    )]
     async fn wait_process(&self, process: &ContainerProcess) -> Result<ProcessExitStatus> {
         let logger = logger_with_process(process);
 
@@ -376,7 +407,10 @@ impl ContainerManager for VirtContainerManager {
         Ok(status.clone())
     }
 
-    #[instrument]
+    #[instrument(
+        skip_all,
+        fields(container_id = %process.container_id(), exec_id = %process.exec_id())
+    )]
     async fn start_process(&self, process: &ContainerProcess) -> Result<PID> {
         let containers = self.containers.read().await;
         let container_id = &process.container_id.container_id;
@@ -411,7 +445,10 @@ impl ContainerManager for VirtContainerManager {
         })
     }
 
-    #[instrument]
+    #[instrument(
+        skip_all,
+        fields(container_id = %process.container_id(), exec_id = %process.exec_id())
+    )]
     async fn state_process(&self, process: &ContainerProcess) -> Result<ProcessStateInfo> {
         let containers = self.containers.read().await;
         let container_id = &process.container_id.container_id;
@@ -440,7 +477,7 @@ impl ContainerManager for VirtContainerManager {
         }
     }
 
-    #[instrument]
+    #[instrument(skip_all, fields(container_id = %id))]
     async fn pause_container(&self, id: &ContainerID) -> Result<()> {
         let containers = self.containers.read().await;
         let c = containers
@@ -450,7 +487,7 @@ impl ContainerManager for VirtContainerManager {
         Ok(())
     }
 
-    #[instrument]
+    #[instrument(skip_all, fields(container_id = %id))]
     async fn resume_container(&self, id: &ContainerID) -> Result<()> {
         let containers = self.containers.read().await;
         let c = containers
@@ -460,7 +497,10 @@ impl ContainerManager for VirtContainerManager {
         Ok(())
     }
 
-    #[instrument]
+    #[instrument(
+        skip_all,
+        fields(container_id = %req.process.container_id(), exec_id = %req.process.exec_id())
+    )]
     async fn resize_process_pty(&self, req: &ResizePTYRequest) -> Result<()> {
         let containers = self.containers.read().await;
         let c = containers
@@ -474,7 +514,7 @@ impl ContainerManager for VirtContainerManager {
         Ok(())
     }
 
-    #[instrument]
+    #[instrument(skip_all, fields(container_id = %id))]
     async fn stats_container(&self, id: &ContainerID) -> Result<StatsInfo> {
         let containers = self.containers.read().await;
         let c = containers
@@ -484,7 +524,7 @@ impl ContainerManager for VirtContainerManager {
         Ok(StatsInfo::from(stats))
     }
 
-    #[instrument]
+    #[instrument(skip_all, fields(container_id = %req.container_id))]
     async fn update_container(&self, req: UpdateRequest) -> Result<()> {
         if let Some(update) = super::live_network::parse(&req)? {
             let containers = self.containers.read().await;
@@ -525,24 +565,27 @@ impl ContainerManager for VirtContainerManager {
         c.update(&resource).await.context("update_container")
     }
 
-    #[instrument]
+    #[instrument(skip_all)]
     async fn pid(&self) -> Result<PID> {
         let vmm_pid = self.get_vmm_master_tid().await?;
         Ok(PID { pid: vmm_pid })
     }
 
-    #[instrument]
-    async fn connect_container(&self, _id: &ContainerID) -> Result<PID> {
+    #[instrument(skip_all, fields(container_id = %id))]
+    async fn connect_container(&self, id: &ContainerID) -> Result<PID> {
         let vmm_pid = self.get_vmm_master_tid().await?;
         Ok(PID { pid: vmm_pid })
     }
 
-    #[instrument]
+    #[instrument(skip_all, fields(container_id = %req.container_id))]
     async fn need_shutdown_sandbox(&self, req: &ShutdownRequest) -> bool {
         req.is_now || self.sid == req.container_id
     }
 
-    #[instrument]
+    #[instrument(
+        skip_all,
+        fields(container_id = %process.container_id(), exec_id = %process.exec_id())
+    )]
     async fn is_sandbox_container(&self, process: &ContainerProcess) -> bool {
         process.process_type == ProcessType::Container
             && process.container_id.container_id == self.sid

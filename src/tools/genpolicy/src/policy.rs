@@ -477,6 +477,24 @@ pub struct ClusterConfig {
     /// (e.g. "nsdelegate", "memory_recursiveprot" on newer kernels).
     #[serde(default)]
     pub cgroup_mount_extras_allowed: Vec<String>,
+
+    /// Runtime API used to create the pod sandbox. The generated policy only
+    /// allows the requests and mount sources of that API. There is no default,
+    /// and no value allowing both: a policy states which API its pods use.
+    #[serde(skip_serializing)]
+    pub runtime_api: RuntimeApi,
+}
+
+/// How the runtime creates the pod sandbox.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RuntimeApi {
+    /// Task API (containerd podsandbox, CRI-O): a pause container is
+    /// created and system files are shared from the host.
+    Task,
+    /// Sandbox API (containerd shim sandboxer): no pause container, and
+    /// system files are written by the agent in the guest.
+    Sandbox,
 }
 
 /// Describes patterns for supported VFIO devices.
@@ -504,6 +522,11 @@ pub struct Devices {
 pub struct SandboxData {
     /// Expected value of the CreateSandboxRequest storages field.
     pub storages: Vec<agent::Storage>,
+
+    /// Anchored regex of the CreateSandboxRequest hostname field, derived
+    /// from each pod spec.
+    #[serde(default)]
+    pub hostname: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -516,13 +539,28 @@ pub struct VfioNvidiaDevices {
     #[serde(skip_serializing)]
     pub gpu_gk_device_type: String,
 
-    /// Allowlist of K8s extended resource names that should be treated as NVIDIA
-    /// passthrough GPU (pGPU) requests when generating policy.
+    /// Deprecated: K8s extended resource names that each count as one NVIDIA
+    /// passthrough GPU. Settings::new folds them into `gpu_resource_counts`
+    /// with a weight of 1 and leaves this empty.
+    #[serde(default, skip_serializing)]
+    pub pgpu_resource_keys: Vec<String>,
+
+    /// K8s extended resource names treated as NVIDIA passthrough GPU requests,
+    /// mapped to the number of physical GPUs one unit of the resource stands
+    /// for (e.g. 8 for a resource that allocates eight GPUs at once).
     ///
     /// This is generation-time configuration; policy enforcement does not need it.
     /// We therefore skip serializing it into `policy_data`.
-    #[serde(skip_serializing)]
-    pub pgpu_resource_keys: Vec<String>,
+    #[serde(default, skip_serializing)]
+    pub gpu_resource_counts: BTreeMap<String, usize>,
+}
+
+impl VfioNvidiaDevices {
+    pub fn fold_legacy_pgpu_resource_keys(&mut self) {
+        for key in std::mem::take(&mut self.pgpu_resource_keys) {
+            self.gpu_resource_counts.entry(key).or_insert(1);
+        }
+    }
 }
 
 enum K8sEnvFromSource {
@@ -646,17 +684,27 @@ impl AgentPolicy {
     pub fn generate_initdata_anno(&self, resource: &dyn yaml::K8sResource) -> String {
         let yaml_containers = resource.get_containers();
         let mut policy_containers = Vec::new();
+        let settings = &self.config.settings;
+        // k8s_resource_init() only adds a pause container for the Task API.
+        let has_pause = settings.cluster_config.runtime_api == RuntimeApi::Task;
 
         for (i, yaml_container) in yaml_containers.iter().enumerate() {
             debug!("generate_initdata_anno: ========================= Container {i}");
-            policy_containers.push(self.get_container_policy(resource, yaml_container, i == 0));
+            policy_containers.push(self.get_container_policy(
+                resource,
+                yaml_container,
+                has_pause && i == 0,
+            ));
         }
+
+        let mut sandbox = settings.sandbox.clone();
+        sandbox.hostname = resource.get_sandbox_hostname(&settings.common.dns_label);
 
         let policy_data = policy::PolicyData {
             containers: policy_containers,
-            request_defaults: self.config.settings.request_defaults.clone(),
-            common: self.config.settings.common.clone(),
-            sandbox: self.config.settings.sandbox.clone(),
+            request_defaults: settings.request_defaults.clone(),
+            common: settings.common.clone(),
+            sandbox,
             devices: self.config.settings.devices.clone(),
             cluster_config: self.config.settings.cluster_config.clone(),
         };
@@ -779,7 +827,7 @@ impl AgentPolicy {
         // Generate expected device entries and annotation key-value pairs for VFIO devices
         let mut runtime_anno_patterns = BTreeMap::new();
         if let Some(nvidia_pgpu_count) = yaml_container
-            .get_nvidia_pgpu_count(&self.config.settings.devices.vfio.nvidia.pgpu_resource_keys)
+            .get_nvidia_pgpu_count(&self.config.settings.devices.vfio.nvidia.gpu_resource_counts)
         {
             if nvidia_pgpu_count > 0 {
                 for _ in 0..nvidia_pgpu_count {
@@ -1013,10 +1061,6 @@ impl AgentPolicy {
             }
         }
 
-        if !is_pause_container {
-            process.Env.push("HOSTNAME=$(host-name)".to_string());
-        }
-
         let service_account_name = if let Some(s) = &yaml_container.serviceAccountName {
             s
         } else {
@@ -1030,6 +1074,7 @@ impl AgentPolicy {
             namespace,
             resource,
             service_account_name,
+            &self.config.settings.allow_unsafe_variables,
         );
         debug!(
             "get_container_process: after get_env_variables: User = {:?}",

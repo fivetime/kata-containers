@@ -332,6 +332,12 @@ pub struct NetConfig {
     #[serde(default)]
     #[serde(skip_serializing_if = "u16_is_zero")]
     pub pci_segment: u16,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub offload_tso: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub offload_ufo: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub offload_csum: bool,
 }
 
 impl Default for NetConfig {
@@ -353,6 +359,9 @@ impl Default for NetConfig {
             fds: None,
             rate_limiter_config: None,
             pci_segment: 0,
+            offload_tso: false,
+            offload_ufo: false,
+            offload_csum: false,
         }
     }
 }
@@ -551,6 +560,10 @@ fn u16_is_zero(v: &u16) -> bool {
     *v == 0
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 // Type used to simplify conversion from a generic Hypervisor config
 // to a CH specific VmConfig.
 #[derive(Debug, Clone, Default)]
@@ -583,6 +596,13 @@ pub struct VmInfo {
     pub state: State,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memory_actual_size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_tree: Option<std::collections::HashMap<String, PciDeviceNode>>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PciDeviceNode {
+    pub pci_bdf: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
@@ -600,6 +620,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_vm_info_vfio_pci_mapping() {
+        let mut config = VmConfig::default();
+        config.cpus.max_phys_bits = 46;
+        let info: VmInfo = serde_json::from_value(serde_json::json!({
+            "config": config,
+            "state": "Running",
+            "device_tree": {
+                "vfio-0": {"id": "vfio-0", "pci_bdf": "0000:00:05.0", "resources": []},
+                "root": {"id": "root", "children": ["vfio-0"]}
+            }
+        }))
+        .unwrap();
+        let tree = info.device_tree.unwrap();
+        assert_eq!(tree["vfio-0"].pci_bdf.as_deref(), Some("0000:00:05.0"));
+        assert!(tree["root"].pci_bdf.is_none());
+        let old_info: VmInfo = serde_json::from_value(serde_json::json!({
+            "config": config, "state": "Created"
+        }))
+        .unwrap();
+        assert!(old_info.device_tree.is_none());
+    }
+
+    #[test]
     fn test_device_iommu_api_values() {
         for (enabled, expected) in [(false, "Off"), (true, "Virtio")] {
             let disk = DiskConfig {
@@ -614,6 +657,26 @@ mod tests {
             serde_json::from_str::<IommuType>("\"Smmuv3\"").unwrap(),
             IommuType::Smmuv3
         );
+    }
+
+    #[test]
+    fn test_net_config_offloads_serialization() {
+        for enabled in [false, true] {
+            let net = NetConfig {
+                offload_tso: enabled,
+                offload_ufo: enabled,
+                offload_csum: enabled,
+                ..Default::default()
+            };
+            let json = serde_json::to_value(&net).unwrap();
+            for field in ["offload_tso", "offload_ufo", "offload_csum"] {
+                if enabled {
+                    assert_eq!(json[field], true, "{field}");
+                } else {
+                    assert!(json.get(field).is_none(), "{} should be omitted", field);
+                }
+            }
+        }
     }
 
     #[test]

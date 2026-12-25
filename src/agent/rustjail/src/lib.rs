@@ -30,6 +30,7 @@ pub mod cgroups;
 pub mod cgroups_rs;
 pub mod console;
 pub mod container;
+mod envd;
 pub mod mount;
 pub mod pipestream;
 pub mod process;

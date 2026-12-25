@@ -51,14 +51,24 @@ impl ResourceManager {
         hypervisor: Arc<dyn Hypervisor>,
         toml_config: Arc<TomlConfig>,
         init_size_manager: InitialSizeManager,
+        attach_runtime: bool,
+        cgroup_parent: Option<&str>,
     ) -> Result<Self> {
         // Regist resource logger for later use.
         logging::register_subsystem_logger("runtimes", "resource");
 
         Ok(Self {
             inner: Arc::new(RwLock::new(
-                ResourceManagerInner::new(sid, agent, hypervisor, toml_config, init_size_manager)
-                    .await?,
+                ResourceManagerInner::new(
+                    sid,
+                    agent,
+                    hypervisor,
+                    toml_config,
+                    init_size_manager,
+                    attach_runtime,
+                    cgroup_parent,
+                )
+                .await?,
             )),
         })
     }
@@ -73,7 +83,7 @@ impl ResourceManager {
         inner.get_device_manager()
     }
 
-    #[instrument]
+    #[instrument(skip_all)]
     pub async fn prepare_before_start_vm(&self, device_configs: Vec<ResourceConfig>) -> Result<()> {
         let mut inner = self.inner.write().await;
         inner.prepare_before_start_vm(device_configs).await
@@ -149,6 +159,7 @@ impl ResourceManager {
         device_manager.set_block_index_pins(pins)
     }
 
+    #[instrument(skip_all)]
     pub async fn setup_after_start_vm(&self) -> Result<()> {
         let mut inner = self.inner.write().await;
         inner.setup_after_start_vm().await

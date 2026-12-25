@@ -34,8 +34,8 @@ use crate::device::nvdimm_device_handler::wait_for_pmem_device;
 use crate::device::scsi_device_handler::get_scsi_device_name;
 use crate::mount::{is_mounted, remove_mounts};
 use crate::storage::{
-    common_storage_handler, grow_to_device, mount_storage, new_device, set_ownership,
-    StorageContext, StorageHandler,
+    common_storage_handler, grow_to_device, mount_rollback_guard, mount_storage, new_device,
+    set_ownership, StorageContext, StorageHandler,
 };
 use slog::Logger;
 #[cfg(target_arch = "s390x")]
@@ -84,8 +84,15 @@ async fn handle_block_storage(
             &mkfs_opts,
         )
         .await?;
+        let mount = mount_rollback_guard(
+            logger,
+            Some(storage.mount_point.clone()),
+            nix::mount::MsFlags::empty(),
+        );
         set_ownership(logger, storage)?;
-        new_device(storage.mount_point.clone())
+        let device = new_device(storage.mount_point.clone())?;
+        scopeguard::ScopeGuard::into_inner(mount);
+        Ok(device)
     } else {
         if options.should_create_filesystem {
             ensure_block_filesystem(logger, storage).await?;
@@ -96,14 +103,7 @@ async fn handle_block_storage(
             .any(|opt| opt == KATA_BLOCK_VOLUME_CHECK_AND_GROW_FS)
         {
             check_ext4_filesystem(logger, &storage.source).await?;
-            if let Err(e) = mount_and_grow(logger, storage).await {
-                // Nothing records the mount yet, and the next attempt could
-                // not check a filesystem that is in use.
-                if matches!(is_mounted(&storage.mount_point), Ok(true)) {
-                    remove_mounts(&[&storage.mount_point])?;
-                }
-                return Err(e);
-            }
+            mount_and_grow(logger, storage).await?;
             return new_device(storage.mount_point.clone());
         }
         let path = common_storage_handler(logger, storage)?;
@@ -142,9 +142,13 @@ async fn check_ext4_filesystem(logger: &Logger, source: &str) -> Result<()> {
 }
 
 async fn mount_and_grow(logger: &Logger, storage: &Storage) -> Result<()> {
-    mount_storage(logger, storage)?;
+    // Unmounts on an error: nothing records the mount yet, and the next
+    // attempt could not check a filesystem that is in use.
+    let mount = mount_storage(logger, storage)?;
     grow_to_device(Path::new(&storage.mount_point), Path::new(&storage.source)).await?;
-    set_ownership(logger, storage)
+    set_ownership(logger, storage)?;
+    scopeguard::ScopeGuard::into_inner(mount);
+    Ok(())
 }
 
 fn block_storage_driver_options(storage: &Storage) -> Result<BlockStorageDriverOptions> {
@@ -224,6 +228,153 @@ async fn ensure_ext4_filesystem(logger: &Logger, source: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct TestSecureMountService;
+
+    #[async_trait::async_trait]
+    impl protocols::confidential_data_hub_ttrpc_async::SecureMountService for TestSecureMountService {
+        async fn secure_mount(
+            &self,
+            _ctx: &ttrpc::asynchronous::TtrpcContext,
+            req: protocols::confidential_data_hub::SecureMountRequest,
+        ) -> ttrpc::Result<protocols::confidential_data_hub::SecureMountResponse> {
+            nix::mount::mount(
+                Some("tmpfs"),
+                req.mount_point.as_str(),
+                Some("tmpfs"),
+                nix::mount::MsFlags::MS_RDONLY,
+                None::<&str>,
+            )
+            .map_err(|error| ttrpc::Error::Others(format!("mock secure mount failed: {error}")))?;
+            Ok(protocols::confidential_data_hub::SecureMountResponse::new())
+        }
+    }
+
+    fn run_in_fresh_process(test_name: &str) -> bool {
+        // Other tests initialize the global CDH OnceCell, so isolate each client state.
+        if std::env::var_os("KATA_TEST_SECURE_MOUNT_PROCESS").as_deref()
+            == Some(std::ffi::OsStr::new(test_name))
+        {
+            return false;
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test_name, "--nocapture"])
+            .env("KATA_TEST_SECURE_MOUNT_PROCESS", test_name)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        true
+    }
+
+    #[tokio::test]
+    async fn test_secure_mount_unavailable_preserves_existing_mount() {
+        test_utils::skip_if_not_root!();
+
+        if run_in_fresh_process(
+            "storage::block_handler::tests::test_secure_mount_unavailable_preserves_existing_mount",
+        ) {
+            return;
+        }
+
+        assert!(!crate::confidential_data_hub::is_cdh_client_initialized());
+        let logger = slog::Logger::root(slog::Discard, o!());
+        let root = tempfile::tempdir().unwrap();
+        let mount_point = root.path().join("mount");
+        fs::create_dir(&mount_point).unwrap();
+        nix::mount::mount(
+            Some("tmpfs"),
+            &mount_point,
+            Some("tmpfs"),
+            nix::mount::MsFlags::MS_RDONLY,
+            None::<&str>,
+        )
+        .unwrap();
+        scopeguard::defer! {
+            if crate::mount::is_mounted(mount_point.to_str().unwrap()).unwrap() {
+                nix::mount::umount(&mount_point).unwrap();
+            }
+        }
+        let storage = Storage {
+            mount_point: mount_point.to_str().unwrap().to_string(),
+            ..storage_with_driver_options(&[
+                EPHEMERAL_ENCRYPTION_DRIVER_OPTION,
+                KATA_BLOCK_VOLUME_CREATE_FS,
+            ])
+        };
+
+        let error = handle_block_storage(&logger, &storage, "1:3")
+            .await
+            .err()
+            .expect("secure mounting without a CDH client should fail");
+        assert!(error.to_string().contains("CDH client not initialized"));
+        assert!(crate::mount::is_mounted(&storage.mount_point).unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_secure_mount_acquired_mount_rollback_and_success() {
+        test_utils::skip_if_not_root!();
+
+        if run_in_fresh_process(
+            "storage::block_handler::tests::test_secure_mount_acquired_mount_rollback_and_success",
+        ) {
+            return;
+        }
+
+        let logger = slog::Logger::root(slog::Discard, o!());
+        let root = tempfile::tempdir().unwrap();
+        let socket_uri = format!("unix://{}", root.path().join("cdh.sock").display());
+        let service = protocols::confidential_data_hub_ttrpc_async::create_secure_mount_service(
+            Arc::new(TestSecureMountService),
+        );
+        let mut server = ttrpc::asynchronous::Server::new()
+            .bind(&socket_uri)
+            .unwrap()
+            .register_service(service);
+        server.start().await.unwrap();
+        crate::confidential_data_hub::init_cdh_client(&socket_uri)
+            .await
+            .unwrap();
+
+        for fail_ownership in [true, false] {
+            let mount_point = root.path().join(format!("mount-{fail_ownership}"));
+            scopeguard::defer! {
+                if crate::mount::is_mounted(mount_point.to_str().unwrap()).unwrap() {
+                    nix::mount::umount(&mount_point).unwrap();
+                }
+            }
+            let storage = Storage {
+                mount_point: mount_point.to_str().unwrap().to_string(),
+                fs_group: fail_ownership
+                    .then_some(protocols::agent::FSGroup {
+                        group_id: 1234,
+                        ..Default::default()
+                    })
+                    .into(),
+                ..storage_with_driver_options(&[
+                    EPHEMERAL_ENCRYPTION_DRIVER_OPTION,
+                    KATA_BLOCK_VOLUME_CREATE_FS,
+                ])
+            };
+
+            let result = handle_block_storage(&logger, &storage, "1:3").await;
+            if fail_ownership {
+                let error = result
+                    .err()
+                    .expect("ownership change on the acquired read-only mount should fail");
+                assert_eq!(
+                    error.downcast_ref::<nix::errno::Errno>(),
+                    Some(&nix::errno::Errno::EROFS)
+                );
+                assert!(!crate::mount::is_mounted(&storage.mount_point).unwrap());
+            } else {
+                let device = result.unwrap();
+                assert_eq!(device.path(), Some(storage.mount_point.as_str()));
+                assert!(crate::mount::is_mounted(&storage.mount_point).unwrap());
+            }
+        }
+
+        server.shutdown().await.unwrap();
+    }
 
     fn storage_with_driver_options(options: &[&str]) -> Storage {
         Storage {
@@ -404,25 +555,23 @@ impl StorageHandler for VirtioBlkPciHandler {
         mut storage: Storage,
         ctx: &mut StorageContext,
     ) -> Result<Arc<dyn StorageDevice>> {
-        let dev_num: String;
-
         // If hot-plugged, get the device node path based on the PCI path
         // otherwise use the virt path provided in Storage Source
-        if storage.source.starts_with("/dev") {
+        let dev_num: String = if storage.source.starts_with("/dev") {
             let metadata = fs::metadata(&storage.source)
                 .context(format!("get metadata on file {:?}", storage.source))?;
             let mode = metadata.permissions().mode();
             if mode & libc::S_IFBLK == 0 {
                 return Err(anyhow!("Invalid device {}", storage.source));
             }
-            dev_num = get_device_number(&storage.source, Some(&metadata))?;
+            get_device_number(&storage.source, Some(&metadata))?
         } else {
             let (root_complex, pcipath) = pcipath_from_dev_tree_path(&storage.source)?;
             let dev_path =
                 get_virtio_blk_pci_device_name(ctx.sandbox, root_complex, &pcipath).await?;
             storage.source = dev_path;
-            dev_num = get_device_number(&storage.source, None)?;
-        }
+            get_device_number(&storage.source, None)?
+        };
 
         handle_block_storage(ctx.logger, &storage, &dev_num).await
     }

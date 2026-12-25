@@ -81,7 +81,7 @@ pub(crate) fn set_sub_path(mount_info: &mut DirectVolumeMountInfo, sub_path: Str
     Ok(())
 }
 
-fn fs_group(mount_info: &DirectVolumeMountInfo) -> Result<Option<FSGroup>> {
+pub(super) fn fs_group(mount_info: &DirectVolumeMountInfo) -> Result<Option<FSGroup>> {
     let Some(gid) = mount_info.metadata.get(METADATA_FS_GROUP) else {
         return Ok(None);
     };

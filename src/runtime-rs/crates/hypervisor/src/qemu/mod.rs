@@ -11,7 +11,7 @@ mod qmp;
 use crate::device::pci_path::PciPath;
 use crate::device::DeviceType;
 use crate::hypervisor_persist::HypervisorState;
-use crate::utils::SocketAddress;
+use crate::utils::{exit_code_from_status, SocketAddress};
 use crate::{Hypervisor, MemoryConfig, TdxConfig};
 use crate::{HypervisorConfig, VcpuThreadIds};
 use inner::QemuInner;
@@ -27,6 +27,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use tokio::sync::{mpsc, Mutex};
+use tracing::instrument;
 
 // Nova Kata (ADR-052): how long a destination waits for its source.
 const MIGRATION_ACCEPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
@@ -69,6 +70,7 @@ impl Qemu {
 
 #[async_trait]
 impl Hypervisor for Qemu {
+    #[instrument(skip_all)]
     async fn prepare_vm(
         &self,
         id: &str,
@@ -84,6 +86,7 @@ impl Hypervisor for Qemu {
         inner.prepare_vm(id, netns, selinux_label).await
     }
 
+    #[instrument(skip_all)]
     async fn start_vm(&self, timeout: i32) -> Result<()> {
         let mut inner = self.inner.write().await;
         inner.start_vm(timeout).await
@@ -110,7 +113,7 @@ impl Hypervisor for Qemu {
         };
         if let Ok(mut process) = process {
             let status = process.wait().await?;
-            waiter.1 = status.code().unwrap_or(0);
+            waiter.1 = exit_code_from_status(status);
             self.inner.read().await.mark_exited();
         }
 

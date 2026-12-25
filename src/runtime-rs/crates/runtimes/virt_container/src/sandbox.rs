@@ -26,29 +26,25 @@ use common::{
 };
 
 use containerd_shim_protos::events::task::{TaskExit, TaskOOM};
-#[cfg(all(
-    feature = "cloud-hypervisor",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(has_cloud_hypervisor)]
 use hypervisor::ch::CloudHypervisor;
 use hypervisor::device::topology::PCIePort;
 use hypervisor::device::util::{get_host_path, DEVICE_TYPE_CHAR};
+#[cfg(feature = "remote")]
 use hypervisor::remote::Remote;
+use hypervisor::vfio_device::{is_dev_vfio_group_path, is_iommufd_devices_cdev_path};
+use hypervisor::VmmNotSpawned;
 use hypervisor::VsockConfig;
+#[cfg(feature = "remote")]
 use hypervisor::HYPERVISOR_REMOTE;
-#[cfg(all(
-    feature = "dragonball",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(has_dragonball)]
 use hypervisor::{dragonball::Dragonball, HYPERVISOR_DRAGONBALL};
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(has_firecracker)]
 use hypervisor::{firecracker::Firecracker, HYPERVISOR_FIRECRACKER};
 use hypervisor::{is_vfio_ap_device, BlockConfigModern, Hypervisor, VfioDeviceBase};
-#[cfg(all(
-    feature = "openvmm",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(has_openvmm)]
 use hypervisor::{openvmm::OpenVmm, HYPERVISOR_NAME_OPENVMM};
+#[cfg(feature = "qemu")]
 use hypervisor::{qemu::Qemu, HYPERVISOR_QEMU};
 use hypervisor::{
     utils::{
@@ -66,10 +62,7 @@ use kata_sys_util::protection::{available_guest_protection, GuestProtection};
 use kata_sys_util::spec::load_oci_spec;
 use kata_types::capabilities::CapabilityBits;
 use kata_types::config::hypervisor::Hypervisor as HypervisorConfig;
-#[cfg(all(
-    feature = "cloud-hypervisor",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(has_cloud_hypervisor)]
 use kata_types::config::hypervisor::HYPERVISOR_NAME_CH;
 use kata_types::config::hypervisor::{VIRTIO_BLK_CCW, VIRTIO_BLK_PCI};
 use kata_types::config::{hypervisor::Factory, TomlConfig};
@@ -211,6 +204,9 @@ pub struct VirtSandbox {
     rescan_lock: Arc<Mutex<()>>,
     cleanup_steps: Arc<Mutex<CleanupSteps>>,
     shutdown_started: Arc<AtomicBool>,
+    // Cancelled when the teardown spawned by shutdown() is done and
+    // Action::Shutdown is queued.
+    shutdown_done: CancellationToken,
     teardown_started: Arc<AtomicBool>,
     /// The guest has exports mounted that it is to unmount at the end.
     has_exports: Arc<AtomicBool>,
@@ -477,6 +473,7 @@ impl VirtSandbox {
             rescan_lock: Arc::new(Mutex::new(())),
             cleanup_steps: Arc::new(Mutex::new(CleanupSteps::default())),
             shutdown_started: Arc::new(AtomicBool::new(false)),
+            shutdown_done: CancellationToken::new(),
             teardown_started: Arc::new(AtomicBool::new(false)),
             has_exports: Arc::new(AtomicBool::new(false)),
             publishing_exit: Arc::new(Mutex::new(())),
@@ -643,10 +640,9 @@ impl VirtSandbox {
         }
     }
 
-    #[instrument]
+    #[instrument(skip_all)]
     async fn prepare_for_start_sandbox(
         &self,
-        id: &str,
         sandbox_config: &SandboxConfig,
     ) -> Result<Vec<ResourceConfig>> {
         let mut resource_configs = vec![];
@@ -857,11 +853,11 @@ impl VirtSandbox {
             info!(sl!(), "pod cdi devices: {:?}", cdi_devices);
 
             let device_nodes = handle_cdi_devices(&cdi_devices).await?;
-            paths.extend(
+            paths.extend(vfio_passthrough_paths(
                 device_nodes
                     .iter()
                     .filter_map(pod_resources_rs::device_node_host_path),
-            );
+            ));
         }
 
         paths.extend(oci_spec_vfio_device_paths());
@@ -947,18 +943,19 @@ impl VirtSandbox {
             if d.typ() != oci::LinuxDeviceType::C {
                 continue;
             }
-            let host_path = match get_host_path(DEVICE_TYPE_CHAR, d.major(), d.minor()) {
-                Ok(p) => p,
-                Err(e) => {
-                    warn!(
-                        sl!(),
-                        "failed to resolve host path for {:?}: {:?}",
-                        d.path(),
-                        e
-                    );
-                    continue;
-                }
-            };
+            let host_path =
+                match get_host_path(DEVICE_TYPE_CHAR, d.major(), d.minor(), Some(d.path())) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        warn!(
+                            sl!(),
+                            "failed to resolve host path for {:?}: {:?}",
+                            d.path(),
+                            e
+                        );
+                        continue;
+                    }
+                };
             // Only process VFIO passthrough devices under /dev/vfio/*.
             // Skip non-VFIO devices and the legacy VFIO control node (/dev/vfio/vfio).
             if !host_path.starts_with("/dev/vfio/") || host_path == "/dev/vfio/vfio" {
@@ -1683,6 +1680,19 @@ impl VirtSandbox {
     }
 }
 
+/// A CDI device can also carry nodes that are not passed through, such as the
+/// VFIO and IOMMUFD control nodes (`/dev/vfio/vfio`, `/dev/iommu`). Keep only
+/// the legacy group nodes (`/dev/vfio/<group>`) and the iommufd cdevs
+/// (`/dev/vfio/devices/vfioN`).
+fn vfio_passthrough_paths(paths: impl IntoIterator<Item = String>) -> Vec<String> {
+    paths
+        .into_iter()
+        .filter(|path| {
+            is_dev_vfio_group_path(path) || is_iommufd_devices_cdev_path(Path::new(path))
+        })
+        .collect()
+}
+
 /// Collect VFIO character device nodes (e.g. /dev/vfio/devices/vfio0) that a CDI
 /// runtime injected directly into the OCI spec for the Docker/nerdctl/podman
 /// flow, where there is no kubelet PodResources API to query. The legacy
@@ -1897,7 +1907,7 @@ impl Sandbox for VirtSandbox {
         self.migration.lock().await.incoming.is_some()
     }
 
-    #[instrument(name = "sb: start")]
+    #[instrument(name = "sb: start", skip_all)]
     async fn start(&self) -> Result<()> {
         let id = &self.sid;
 
@@ -1956,7 +1966,7 @@ impl Sandbox for VirtSandbox {
         // generate device and setup before start vm
         // should after hypervisor.prepare_vm
         self.setup_network_before_start_vm(sandbox_config).await?;
-        let resources = self.prepare_for_start_sandbox(id, sandbox_config).await?;
+        let resources = self.prepare_for_start_sandbox(sandbox_config).await?;
 
         let set_up = self
             .resource_manager
@@ -1968,6 +1978,11 @@ impl Sandbox for VirtSandbox {
         // start vm
         inner.vmm_start_attempted = true;
         let started = self.hypervisor.start_vm(10_000).await.context("start vm");
+        // Cleanup waits for a VMM's exit to be confirmed, and one that was
+        // never spawned has none.
+        if started.as_ref().is_err_and(|err| err.is::<VmmNotSpawned>()) {
+            inner.vmm_start_attempted = false;
+        }
         // A start that fails after spawning the VMM gets no exit watcher.
         // stop() then needs the identity to confirm the exit, or cleanup
         // never runs.
@@ -2177,7 +2192,7 @@ impl Sandbox for VirtSandbox {
         // should after hypervisor.prepare_vm
         self.setup_network_before_start_vm(sandbox_config).await?;
         let resources = self
-            .prepare_for_start_sandbox(id, sandbox_config)
+            .prepare_for_start_sandbox(sandbox_config)
             .await
             .context("prepare resources before start vm")?;
 
@@ -2192,6 +2207,11 @@ impl Sandbox for VirtSandbox {
             .start_vm(10_000)
             .await
             .context("start template vm");
+        // Cleanup waits for a VMM's exit to be confirmed, and one that was
+        // never spawned has none.
+        if started.as_ref().is_err_and(|err| err.is::<VmmNotSpawned>()) {
+            inner.vmm_start_attempted = false;
+        }
         self.remember_vmm_process().await;
         started?;
         info!(sl!(), "vm started from template");
@@ -2334,6 +2354,9 @@ impl Sandbox for VirtSandbox {
         Ok(())
     }
 
+    // The span covers the wait for teardown, not the spawned task, so spans
+    // started inside teardown do not nest under it.
+    #[instrument(name = "sandbox.shutdown", skip_all)]
     async fn shutdown(&self) -> Result<()> {
         info!(sl!(), "shutdown");
         // The RPC has a short deadline. Keep the finalizer owned by the shim
@@ -2341,6 +2364,8 @@ impl Sandbox for VirtSandbox {
         if !self.shutdown_started.swap(true, Ordering::AcqRel) {
             let sandbox = self.clone();
             tokio::spawn(async move {
+                // Release shutdown() waiters however this task ends.
+                let _done = sandbox.shutdown_done.clone().drop_guard();
                 sandbox.monitor.stop().await;
                 sandbox.teardown().await;
                 if let Err(err) = finish_cleanup(
@@ -2371,6 +2396,9 @@ impl Sandbox for VirtSandbox {
                 }
             });
         }
+        // `shim delete` follows the reply and kills what is left in the
+        // sandbox cgroup, this shim included, so reply after the teardown.
+        self.shutdown_done.cancelled().await;
         Ok(())
     }
 
@@ -2810,24 +2838,17 @@ impl Persist for VirtSandbox {
             bootstrap: false,
             keep_abnormal: Some(keep_abnormal),
             hypervisor: match hypervisor_state.hypervisor_type.as_str() {
-                #[cfg(all(
-                    feature = "dragonball",
-                    any(target_arch = "x86_64", target_arch = "aarch64")
-                ))]
+                #[cfg(has_dragonball)]
                 HYPERVISOR_DRAGONBALL => Ok(Some(hypervisor_state)),
-                #[cfg(all(
-                    feature = "cloud-hypervisor",
-                    any(target_arch = "x86_64", target_arch = "aarch64")
-                ))]
+                #[cfg(has_cloud_hypervisor)]
                 HYPERVISOR_NAME_CH => Ok(Some(hypervisor_state)),
-                #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+                #[cfg(has_firecracker)]
                 HYPERVISOR_FIRECRACKER => Ok(Some(hypervisor_state)),
+                #[cfg(feature = "qemu")]
                 HYPERVISOR_QEMU => Ok(Some(hypervisor_state)),
+                #[cfg(feature = "remote")]
                 HYPERVISOR_REMOTE => Ok(Some(hypervisor_state)),
-                #[cfg(all(
-                    feature = "openvmm",
-                    any(target_arch = "x86_64", target_arch = "aarch64")
-                ))]
+                #[cfg(has_openvmm)]
                 HYPERVISOR_NAME_OPENVMM => Ok(Some(hypervisor_state)),
                 _ => Err(anyhow!(
                     "Unsupported hypervisor {}",
@@ -2848,41 +2869,34 @@ impl Persist for VirtSandbox {
         let mut h = sandbox_state.hypervisor.unwrap_or_default();
         h.id = restored_hypervisor_id(&sandbox_args.sid, &h.id)?;
         let hypervisor = match h.hypervisor_type.as_str() {
-            #[cfg(all(
-                feature = "dragonball",
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            ))]
+            #[cfg(has_dragonball)]
             HYPERVISOR_DRAGONBALL => {
                 let hypervisor = Arc::new(Dragonball::restore((), h).await?) as Arc<dyn Hypervisor>;
                 Ok(hypervisor)
             }
-            #[cfg(all(
-                feature = "cloud-hypervisor",
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            ))]
+            #[cfg(has_cloud_hypervisor)]
             HYPERVISOR_NAME_CH => {
                 let hypervisor =
                     Arc::new(CloudHypervisor::restore((), h).await?) as Arc<dyn Hypervisor>;
                 Ok(hypervisor)
             }
-            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            #[cfg(has_firecracker)]
             HYPERVISOR_FIRECRACKER => {
                 let hypervisor =
                     Arc::new(Firecracker::restore((), h).await?) as Arc<dyn Hypervisor>;
                 Ok(hypervisor)
             }
+            #[cfg(feature = "qemu")]
             HYPERVISOR_QEMU => {
                 let hypervisor = Arc::new(Qemu::restore((), h).await?) as Arc<dyn Hypervisor>;
                 Ok(hypervisor)
             }
+            #[cfg(feature = "remote")]
             HYPERVISOR_REMOTE => {
                 let hypervisor = Arc::new(Remote::restore((), h).await?) as Arc<dyn Hypervisor>;
                 Ok(hypervisor)
             }
-            #[cfg(all(
-                feature = "openvmm",
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            ))]
+            #[cfg(has_openvmm)]
             HYPERVISOR_NAME_OPENVMM => {
                 let hypervisor = Arc::new(OpenVmm::restore((), h).await?) as Arc<dyn Hypervisor>;
                 Ok(hypervisor)
@@ -2926,6 +2940,7 @@ impl Persist for VirtSandbox {
             rescan_lock: Arc::new(Mutex::new(())),
             cleanup_steps: Arc::new(Mutex::new(CleanupSteps::default())),
             shutdown_started: Arc::new(AtomicBool::new(false)),
+            shutdown_done: CancellationToken::new(),
             teardown_started: Arc::new(AtomicBool::new(false)),
             has_exports: Arc::new(AtomicBool::new(false)),
             publishing_exit: Arc::new(Mutex::new(())),
@@ -3293,6 +3308,37 @@ mod tests {
     use std::time::Duration;
 
     const NOTIFY_TIMEOUT: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn a_start_that_spawned_no_vmm_is_told_apart_under_its_context() {
+        let not_spawned = Err::<(), _>(anyhow::Error::new(VmmNotSpawned(anyhow!("held"))))
+            .context("start vm")
+            .unwrap_err();
+        let failed = anyhow!("held").context("start vm");
+
+        assert!(not_spawned.is::<VmmNotSpawned>());
+        assert!(!failed.is::<VmmNotSpawned>());
+    }
+
+    #[test]
+    fn test_vfio_passthrough_paths_skips_control_and_non_vfio_nodes() {
+        // Device nodes of a CDI device, from a device plugin or a DRA driver,
+        // that mixes the VFIO devices with control and non-VFIO nodes.
+        let paths = [
+            "/dev/vfio/vfio",
+            "/dev/iommu",
+            "/dev/vfio/22",
+            "/dev/vfio/devices/vfio0",
+            "/dev/vfio/devices",
+            "/dev/dri/renderD128",
+        ]
+        .map(String::from);
+
+        assert_eq!(
+            vfio_passthrough_paths(paths),
+            vec!["/dev/vfio/22", "/dev/vfio/devices/vfio0"]
+        );
+    }
 
     #[tokio::test]
     async fn test_sandbox_exit_reaches_a_waiter_that_subscribes_afterwards() {

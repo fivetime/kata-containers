@@ -3,8 +3,12 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#[path = "../common/mod.rs"]
+mod common;
+
 #[cfg(test)]
 mod tests {
+    use super::common::genpolicy_succeeds_stdin;
     use anyhow::Context;
     use std::collections::BTreeMap;
     use std::fmt::{self, Display};
@@ -140,12 +144,46 @@ mod tests {
 
     #[derive(Clone, Debug, Deserialize, Serialize)]
     struct TestCases {
+        #[serde(default)]
         bases: BTreeMap<String, TestRequest>,
         cases: Vec<TestCase>,
     }
 
+    /// Another way to run the test cases of a directory.
+    struct Variant {
+        /// Applied to pod.yaml.
+        pod_patch: Patch,
+        /// Applied to every CreateContainerRequest before the case patch.
+        request_patch: Patch,
+        /// Applied to the genpolicy settings after settings-patch.json.
+        settings_patch: Patch,
+        /// Test case file to run. Its bases extend those of testcases.json.
+        cases: &'static str,
+    }
+
+    impl Default for Variant {
+        fn default() -> Self {
+            Variant {
+                pod_patch: Patch(Vec::new()),
+                request_patch: Patch(Vec::new()),
+                settings_patch: Patch(Vec::new()),
+                cases: "testcases.json",
+            }
+        }
+    }
+
+    fn json_patch(value: serde_json::Value) -> Patch {
+        serde_json::from_value(value).unwrap()
+    }
+
+    fn runtime_api_patch(runtime_api: &str) -> Patch {
+        json_patch(serde_json::json!([
+            {"op": "replace", "path": "/cluster_config/runtime_api", "value": runtime_api}
+        ]))
+    }
+
     /// Run tests from the given directory.
-    /// The directory is searched under `src/tools/genpolicy/tests/testdata`, and
+    /// The directory is searched under `src/tools/genpolicy/tests/policy/testdata`, and
     /// it must contain a `pod.yaml` file as well as a `testcases.json` file.
     /// The pod must produce a policy when fed into genpolicy, so there
     /// should be exactly one entry with a PodSpec. The test case file contains named base
@@ -154,6 +192,12 @@ mod tests {
     /// An optional `settings-patch.json` file in the test case directory customizes
     /// the genpolicy settings used by that test.
     async fn runtests(test_case_dir: &str) {
+        runtests_variant(test_case_dir, &Variant::default()).await;
+    }
+
+    async fn runtests_variant(test_case_dir: &str, variant: &Variant) {
+        let pod_patch = &variant.pod_patch;
+        let request_patch = &variant.request_patch;
         // Check if config_map.yaml exists.
         // If it does, we need to copy it to the workdir.
         let is_config_map_file_present = path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -169,59 +213,44 @@ mod tests {
         };
 
         // Prepare temp dir for running genpolicy.
-        let (workdir, testdata_dir) = prepare_workdir(test_case_dir, &files_to_copy);
+        let (workdir, testdata_dir) = prepare_workdir(test_case_dir, variant.cases, &files_to_copy);
 
-        let settings = prepare_settings(&workdir, &testdata_dir);
-
-        let config_files = if is_config_map_file_present {
-            Some(vec![workdir
-                .join("config_map.yaml")
-                .to_str()
-                .unwrap()
-                .to_string()])
-        } else {
-            None
-        };
-
-        let config = genpolicy::utils::Config {
-            base64_out: false,
-            config_files,
-            containerd_socket_path: None, // Some(String::from("/var/run/containerd/containerd.sock")),
-            insecure_registries: Vec::new(),
-            layers_cache: genpolicy::layers_cache::ImageLayersCache::new(&None),
-            raw_out: false,
-            rego_rules_path: workdir.join("rules.rego").to_str().unwrap().to_string(),
-            runtime_class_names: Vec::new(),
-            settings,
-            silent_unsupported_fields: false,
-            use_cache: false,
-            version: false,
-            yaml_file: workdir.join("pod.yaml").to_str().map(|s| s.to_string()),
-            initdata: kata_types::initdata::InitData::new("sha256", "0.1.0"),
-        };
-
-        // The container repos/network calls can be unreliable, so retry
-        // a few times before giving up.
-        let mut initdata_anno = String::new();
-        for i in 0..6 {
-            initdata_anno = match genpolicy::policy::AgentPolicy::from_files(&config).await {
-                Ok(policy) => {
-                    assert_eq!(policy.resources.len(), 1);
-                    policy.resources[0].generate_initdata_anno(&policy)
-                }
-                Err(e) => {
-                    if i == 5 {
-                        panic!("Failed to generate policy after 6 attempts");
-                    } else {
-                        println!("Retrying to generate policy: {e}");
-                        tokio::time::sleep(tokio::time::Duration::from_secs(10)).await;
-                        continue;
-                    }
-                }
-            };
-            break;
+        if !pod_patch.0.is_empty() {
+            let pod_path = workdir.join("pod.yaml");
+            let mut pod: serde_json::Value =
+                serde_yaml::from_str(&fs::read_to_string(&pod_path).unwrap()).unwrap();
+            patch(&mut pod, pod_patch).unwrap();
+            fs::write(&pod_path, serde_yaml::to_string(&pod).unwrap()).unwrap();
         }
-        let policy = decode_policy(&initdata_anno);
+
+        prepare_settings(&workdir, &testdata_dir, &variant.settings_patch);
+
+        let pod_yaml = fs::read(workdir.join("pod.yaml")).expect("should read pod YAML");
+        let resources: Vec<serde_yaml::Value> = serde_yaml::Deserializer::from_slice(&pod_yaml)
+            .map(serde_yaml::Value::deserialize)
+            .collect::<Result<_, _>>()
+            .expect("pod YAML should parse");
+        assert_eq!(
+            resources.iter().filter(|value| !value.is_null()).count(),
+            1,
+            "pod YAML should contain exactly one resource"
+        );
+        let output = genpolicy_succeeds_stdin(&pod_yaml, |cmd| {
+            cmd.current_dir(&workdir)
+                .arg("--base64-out")
+                .arg("--rego-rules-path")
+                .arg(workdir.join("rules.rego"))
+                .arg("--json-settings-path")
+                .arg(&workdir);
+            if is_config_map_file_present {
+                cmd.arg("--config-file")
+                    .arg(workdir.join("config_map.yaml"));
+            }
+        })
+        .expect("genpolicy should generate a policy");
+        let initdata_anno =
+            str::from_utf8(&output.stdout).expect("genpolicy output should be UTF-8");
+        let policy = decode_policy(initdata_anno);
 
         // write policy to a file
         fs::write(workdir.join("policy.rego"), &policy).unwrap();
@@ -240,10 +269,17 @@ mod tests {
 
         // Run through the test cases and evaluate the canned requests.
 
-        let case_file =
-            File::open(testdata_dir.join("testcases.json")).expect("test case file should open");
-        let test_cases: TestCases =
-            serde_json::from_reader(case_file).expect("test case file should parse");
+        let read_cases = |name: &str| -> TestCases {
+            let case_file =
+                File::open(testdata_dir.join(name)).expect("test case file should open");
+            serde_json::from_reader(case_file).expect("test case file should parse")
+        };
+        let mut test_cases = read_cases(variant.cases);
+        if variant.cases != "testcases.json" {
+            for (name, base) in read_cases("testcases.json").bases {
+                test_cases.bases.entry(name).or_insert(base);
+            }
+        }
 
         for test_case in test_cases.cases {
             println!("\n== case: {} ==\n", test_case.description);
@@ -253,6 +289,9 @@ mod tests {
                 .get(&test_case.base)
                 .unwrap_or_else(|| panic!("Unknown test case base: {}", test_case.base));
             let mut request = serialize_request_only(base).unwrap();
+            if matches!(base, TestRequest::CreateContainerRequest(_)) {
+                patch(&mut request, request_patch).unwrap();
+            }
             patch(&mut request, &test_case.patch).unwrap_or_else(|e| {
                 panic!(
                     "Failed to apply patch for test case {}: {}",
@@ -300,14 +339,25 @@ mod tests {
             .to_string()
     }
 
-    fn prepare_settings(
-        workdir: &path::Path,
-        testdata_dir: &path::Path,
-    ) -> genpolicy::settings::Settings {
+    #[test]
+    fn successful_non_policy_output_is_not_retried() {
+        let attempts = std::cell::Cell::new(0);
+        let output = genpolicy_succeeds_stdin(b"", |cmd| {
+            attempts.set(attempts.get() + 1);
+            cmd.arg("--version");
+        })
+        .expect("genpolicy version command should succeed");
+
+        let initdata_anno = str::from_utf8(&output.stdout).unwrap();
+        assert!(std::panic::catch_unwind(|| decode_policy(initdata_anno)).is_err());
+        assert_eq!(attempts.get(), 1);
+    }
+
+    fn prepare_settings(workdir: &path::Path, testdata_dir: &path::Path, variant_patch: &Patch) {
+        let drop_in_dir = workdir.join("genpolicy-settings.d");
         let settings_patch = testdata_dir.join("settings-patch.json");
         if settings_patch.exists() {
-            let drop_in_dir = workdir.join("genpolicy-settings.d");
-            fs::create_dir(&drop_in_dir).expect("settings drop-in directory should be created");
+            fs::create_dir_all(&drop_in_dir).expect("settings drop-in directory should be created");
             fs::copy(&settings_patch, drop_in_dir.join("settings-patch.json"))
                 .context(format!(
                     "{:?} --> {:?}",
@@ -316,16 +366,26 @@ mod tests {
                 ))
                 .expect("copying the settings patch should not fail");
         }
-
-        genpolicy::settings::Settings::new(workdir.to_str().unwrap())
+        if !variant_patch.0.is_empty() {
+            fs::create_dir_all(&drop_in_dir).expect("settings drop-in directory should be created");
+            fs::write(
+                drop_in_dir.join("variant-patch.json"),
+                serde_json::to_string(variant_patch).unwrap(),
+            )
+            .expect("writing the variant settings patch should not fail");
+        }
     }
 
     fn prepare_workdir(
         test_case_dir: &str,
+        cases: &str,
         files_to_copy: &[&str],
     ) -> (path::PathBuf, path::PathBuf) {
-        // Prepare temp dir for running genpolicy.
-        let workdir = path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(test_case_dir);
+        // Prepare temp dir for running genpolicy. Tests run concurrently, so
+        // each case file of a directory gets its own.
+        let workdir = path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(test_case_dir)
+            .join(cases.trim_end_matches(".json"));
         fs::create_dir_all(&workdir)
             .expect("should be able to create directories under CARGO_TARGET_TMPDIR");
 
@@ -433,8 +493,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_create_container_mount_source() {
+        runtests("createcontainer/mount_source").await;
+    }
+
+    #[tokio::test]
+    async fn test_create_container_sandboxapi_resolver() {
+        // Variants sharing a case file share a work directory, so run them
+        // sequentially.
+        let dir = "createcontainer/sandboxapi_resolver";
+        runtests(dir).await;
+        runtests_variant(
+            dir,
+            &Variant {
+                pod_patch: json_patch(serde_json::json!([
+                    {"op": "add", "path": "/spec/containers/0/securityContext/readOnlyRootFilesystem", "value": true}
+                ])),
+                request_patch: json_patch(serde_json::json!([
+                    {"op": "replace", "path": "/OCI/Root/Readonly", "value": true},
+                    {"op": "replace", "path": "/OCI/Mounts/8/options/2", "value": "ro"},
+                    {"op": "replace", "path": "/OCI/Mounts/9/options/2", "value": "ro"}
+                ])),
+                ..Default::default()
+            },
+        )
+        .await;
+        runtests_variant(
+            dir,
+            &Variant {
+                settings_patch: runtime_api_patch("task"),
+                cases: "testcases-task-api.json",
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_create_sandbox_hostname() {
+        let dir = "createsandbox";
+        runtests_variant(
+            dir,
+            &Variant {
+                pod_patch: json_patch(serde_json::json!([
+                    {"op": "add", "path": "/spec/hostname", "value": "web"}
+                ])),
+                cases: "testcases-hostname-spec.json",
+                ..Default::default()
+            },
+        )
+        .await;
+        for cases in [
+            "testcases-hostname-fqdn.json",
+            "testcases-hostname-fqdn-no-cluster-domain.json",
+        ] {
+            runtests_variant(
+                dir,
+                &Variant {
+                    pod_patch: json_patch(serde_json::json!([
+                        {"op": "add", "path": "/spec/subdomain", "value": "db"},
+                        {"op": "add", "path": "/spec/setHostnameAsFQDN", "value": true}
+                    ])),
+                    cases,
+                    ..Default::default()
+                },
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
     async fn test_state_create_container() {
         runtests("state/createcontainer").await;
+        runtests_variant(
+            "state/createcontainer",
+            &Variant {
+                settings_patch: runtime_api_patch("sandbox"),
+                cases: "testcases-sandbox-api.json",
+                ..Default::default()
+            },
+        )
+        .await;
     }
 
     #[tokio::test]
@@ -495,11 +634,60 @@ mod tests {
     #[tokio::test]
     async fn test_create_container_gpu_vfio_cdi() {
         runtests("createcontainer/gpu_vfio_cdi").await;
+
+        // Run these variants sequentially because prepare_workdir reuses the
+        // same directory for invocations with the same fixture and case file.
+        // One two-GPU partition must satisfy the same positive and negative
+        // device/CDI checks as two individually requested GPUs.
+        runtests_variant(
+            "createcontainer/gpu_vfio_cdi",
+            &Variant {
+                pod_patch: json_patch(serde_json::json!([{
+                    "op": "replace",
+                    "path": "/spec/containers/0/resources/limits",
+                    "value": {"nvidia.com/nvlink-2gpu": "1"}
+                }])),
+                ..Default::default()
+            },
+        )
+        .await;
+
+        for size in [4, 8] {
+            let mut request_patch = vec![serde_json::json!({
+                "op": "replace", "path": "/devices", "value": []
+            })];
+            for index in 2..size {
+                request_patch.push(serde_json::json!({
+                    "op": "add",
+                    "path": format!("/OCI/Annotations/cdi.k8s.io~1vfio{}", index + 1),
+                    "value": format!("nvidia.com/gpu={index}")
+                }));
+            }
+            runtests_variant(
+                "createcontainer/gpu_vfio_cdi",
+                &Variant {
+                    pod_patch: json_patch(serde_json::json!([{
+                        "op": "replace",
+                        "path": "/spec/containers/0/resources/limits",
+                        "value": {format!("nvidia.com/nvlink-{size}gpu"): "1"}
+                    }])),
+                    request_patch: json_patch(serde_json::Value::Array(request_patch)),
+                    cases: "nvlink-testcases.json",
+                    ..Default::default()
+                },
+            )
+            .await;
+        }
     }
 
     #[tokio::test]
     async fn test_create_container_ignored_fields() {
         runtests("createcontainer/ignored_fields").await;
+    }
+
+    #[tokio::test]
+    async fn test_create_container_linux() {
+        runtests("createcontainer/linux").await;
     }
 
     #[tokio::test]

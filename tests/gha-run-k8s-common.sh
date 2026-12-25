@@ -885,7 +885,7 @@ function delete_test_cluster_namespace() {
 
 function delete_test_runners(){
 	echo "Delete test scripts"
-	local scripts_names=( "run_kubernetes_tests.sh" "bats" )
+	local scripts_names=( "run_kubernetes_tests.sh" "run_kubernetes_nv_tests.sh" "bats" )
 	for script_name in "${scripts_names[@]}"; do
 		pids=$(pgrep -f "${script_name}")
 		if [[ -n "${pids}" ]]; then
@@ -1038,7 +1038,7 @@ function helm_helper() {
 	# Enable node-feature-discovery deployment
 	yq -i ".node-feature-discovery.enabled = true" "${values_yaml}"
 
-	# Do not enable on nvidia-gpu-* tests, as it'll be deployed by the GPU operator
+	# GPU runners provide NFD as part of their device provisioning setup.
 	if [[ "${KATA_HYPERVISOR}" == *"nvidia-gpu"* ]]; then
 		yq -i ".node-feature-discovery.enabled = false" "${values_yaml}"
 		yq -i ".runtimeClasses.createDefault = true" "${values_yaml}"

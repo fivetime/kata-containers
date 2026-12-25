@@ -112,7 +112,7 @@ impl RawblockVolume {
             .await
             .context("do handle device failed.")?;
 
-        let block_volume = handle_block_volume(
+        let (mut storage, mut mount, device_id) = handle_block_volume(
             device_info,
             m,
             read_only,
@@ -123,13 +123,13 @@ impl RawblockVolume {
         .await
         .context("do handle block volume failed")?;
 
-        let (mut storage, mut mount, device_id) = block_volume;
         let mut storages = vec![];
         if shared_in_pod {
             storage.fs_type = mount_info.fs_type.clone();
             let source = storage.source.clone();
             (storages, mount) = guest_volume::shared_mount(storage, &source, m, mount_info)?;
         } else {
+            storage.fs_group = guest_volume::fs_group(mount_info)?;
             storages.push(storage);
         }
 

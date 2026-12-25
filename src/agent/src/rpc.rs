@@ -29,7 +29,7 @@ use ttrpc::{
     r#async::{Server as TtrpcServer, TtrpcContext},
 };
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use cgroups::FreezerState;
 use oci::{Hooks, LinuxNamespace, Spec};
 use oci_spec::runtime as oci;
@@ -82,7 +82,9 @@ use crate::features::get_build_features;
 use crate::metrics::{get_metrics, is_collection_in_progress};
 use crate::mount::baremount;
 use crate::namespace::{NSTYPEIPC, NSTYPEPID, NSTYPEUTS};
-use crate::network::setup_guest_dns;
+use crate::network::{
+    copy_sandbox_files, remove_sandbox_files, setup_guest_dns, setup_guest_hostname,
+};
 use crate::passfd_io;
 use crate::pci;
 use crate::random;
@@ -93,6 +95,7 @@ use crate::storage::{
 use crate::storage_network::{is_storage_interface, split_routes, StorageNetwork};
 use crate::util;
 use crate::version::{AGENT_VERSION, API_VERSION};
+use crate::vsock;
 use crate::AGENT_CONFIG;
 use crate::{confidential_data_hub, linux_abi::*};
 #[cfg(feature = "devicemapper")]
@@ -363,6 +366,9 @@ impl AgentService {
         let mut s = self.sandbox.lock().await;
         s.container_mounts.insert(cid.clone(), m);
 
+        if use_sandbox_pidns {
+            s.ensure_shared_pidns().await?;
+        }
         update_container_namespaces(&s, &mut oci, use_sandbox_pidns)?;
 
         // Append guest hooks
@@ -370,9 +376,10 @@ impl AgentService {
 
         // write spec to bundle path, hooks might
         // read ocispec
-        let olddir = setup_bundle(&cid, &mut oci)?;
+        let (olddir, sandbox_files) = setup_bundle(&cid, &mut oci)?;
         // restore the cwd for kata-agent process.
         defer!(unistd::chdir(&olddir).unwrap());
+        let sandbox_files = scopeguard::guard(sandbox_files, |files| remove_sandbox_files(&files));
 
         // determine which cgroup driver to take and then assign to use_systemd_cgroup
         // systemd: "[slice]:[prefix]:[name]"
@@ -436,6 +443,7 @@ impl AgentService {
         s.update_shared_pidns(&ctr)?;
         s.setup_shared_mounts(&ctr, &req.shared_mounts)?;
         s.add_container(ctr);
+        scopeguard::ScopeGuard::into_inner(sandbox_files);
         info!(sl(), "created container!");
 
         Ok(())
@@ -1747,6 +1755,7 @@ impl agent_ttrpc::AgentService for AgentService {
             }
         }
 
+        setup_guest_hostname(&req.hostname).map_ttrpc_err(same)?;
         setup_guest_dns(sl(), &req.dns).map_ttrpc_err(same)?;
         {
             let mut s = self.sandbox.lock().await;
@@ -2308,8 +2317,12 @@ pub async fn start(
     let health_service = Box::new(HealthService {});
     let hservice = health_ttrpc::create_health(Arc::new(*health_service));
 
+    let listener = vsock::create_listener(server_address)
+        .await
+        .context("creating listener")?;
+
     let server = TtrpcServer::new()
-        .bind(server_address)?
+        .add_listener(listener)
         .register_service(aservice)
         .register_service(hservice);
 
@@ -2851,7 +2864,9 @@ async fn do_add_swap_path(req: &AddSwapPathRequest) -> Result<()> {
 // - config.json at /<CONTAINER_BASE>/<cid>/config.json
 // - container rootfs bind mounted at /<CONTAINER_BASE>/<cid>/rootfs
 // - modify container spec root to point to /<CONTAINER_BASE>/<cid>/rootfs
-pub fn setup_bundle(cid: &str, spec: &mut Spec) -> Result<PathBuf> {
+// Returns the previous cwd and the private sandbox files created in the
+// bundle, which the caller must remove if the container is not created.
+pub fn setup_bundle(cid: &str, spec: &mut Spec) -> Result<(PathBuf, Vec<PathBuf>)> {
     let spec_root = if let Some(sr) = &spec.root() {
         sr
     } else {
@@ -2886,20 +2901,26 @@ pub fn setup_bundle(cid: &str, spec: &mut Spec) -> Result<PathBuf> {
     oci_root.set_readonly(spec_root.readonly());
     spec.set_root(Some(oci_root));
 
-    let _ = spec.save(
-        config_path
-            .to_str()
-            .ok_or_else(|| anyhow!("cannot convert path to unicode"))?,
-    );
+    let sandbox_files = copy_sandbox_files(spec, &bundle_path)?;
 
-    let olddir = unistd::getcwd().context("cannot getcwd")?;
-    unistd::chdir(
-        bundle_path
-            .to_str()
-            .ok_or_else(|| anyhow!("cannot convert bundle path to unicode"))?,
-    )?;
+    let enter_bundle = || -> Result<PathBuf> {
+        let _ = spec.save(
+            config_path
+                .to_str()
+                .ok_or_else(|| anyhow!("cannot convert path to unicode"))?,
+        );
 
-    Ok(olddir)
+        let olddir = unistd::getcwd().context("cannot getcwd")?;
+        unistd::chdir(
+            bundle_path
+                .to_str()
+                .ok_or_else(|| anyhow!("cannot convert bundle path to unicode"))?,
+        )?;
+        Ok(olddir)
+    };
+    let olddir = enter_bundle().inspect_err(|_| remove_sandbox_files(&sandbox_files))?;
+
+    Ok((olddir, sandbox_files))
 }
 
 fn load_kernel_module(module: &protocols::agent::KernelModule) -> Result<()> {
@@ -2912,7 +2933,15 @@ fn load_kernel_module(module: &protocols::agent::KernelModule) -> Result<()> {
         "load_kernel_module {}: {:?}", module.name, module.parameters
     );
 
-    let mut args = vec!["-v", &module.name];
+    if !module
+        .name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        || module.name.starts_with('-')
+    {
+        return Err(anyhow!("invalid kernel module name: {}", module.name));
+    }
+    let mut args = vec!["-v", "--", &module.name];
 
     if !module.parameters.is_empty() {
         args.extend(module.parameters.iter().map(String::as_str));
@@ -2992,7 +3021,9 @@ pub(crate) async fn cdh_secure_mount(
     mkfs_opts: &str,
 ) -> Result<()> {
     if !confidential_data_hub::is_cdh_client_initialized() {
-        return Ok(());
+        bail!(
+            "cannot securely mount device {device_id} at {mount_point}: CDH client not initialized"
+        );
     }
 
     let integrity = AGENT_CONFIG.secure_storage_integrity.to_string();

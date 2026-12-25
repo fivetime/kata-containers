@@ -92,7 +92,10 @@ Shims can also have configuration options specific to them:
 
 The optional `shims.<shim>.dropIn` field lets you add a custom Kata drop-in for a
 default (non-custom) runtime. kata-deploy writes it as
-`config.d/50-user-overrides.toml` for that shim.
+`config.d/50-user-overrides.toml` for that shim. The shim's `kata-<shim>-debug`
+and `kata-<shim>-devkit` runtimes get the same drop-in, so that they run the same
+configuration as the shim. The devkit runtime still appends its debug extension to
+any `guest_extension_images` the drop-in sets.
 
 !!! warning "`enabled: true` alone cannot bring back a shim that is not in `values.yaml`"
 
@@ -115,6 +118,18 @@ not forwarded unless listed below.
 
 Additional containerd annotation patterns can be enabled globally or for one
 shim:
+
+!!! note "Regular expressions and glob patterns"
+    Kata's `enable_annotations` entries are regular expressions matched against
+    the annotation name after `io.katacontainers.config.hypervisor.`. For example,
+    `enable_iommu` also matches `enable_iommu_platform`; `^enable_iommu$` matches
+    only `enable_iommu`.
+
+    Containerd's annotation filters, including `extraPodAnnotations`, use glob
+    patterns on the full key instead. Do not copy regular expressions into
+    `extraPodAnnotations`. Use an exact key such as
+    `io.katacontainers.config.hypervisor.enable_iommu`, or an appropriate glob
+    pattern.
 
 ```yaml title="values.yaml"
 containerd:
@@ -330,7 +345,8 @@ k8sDistribution: k8s   # k8s | k3s | rke2 | k0s | microk8s
 
 Any other value means the default location, `/etc/containerd/` — so `kubeadm` and
 `vanilla` are as good as `k8s`. Set `containerd.configDir` instead if your
-containerd matches none of the presets.
+containerd matches none of the presets or keeps its configuration in a
+non-standard directory.
 
 !!! warning "A wrong value stops the install before changing the node"
 
@@ -1396,9 +1412,9 @@ Includes:
 - `qemu-nvidia-gpu-snp` and `qemu-nvidia-gpu-snp-runtime-rs` - GPU with AMD SEV-SNP (amd64)
 - `qemu-nvidia-gpu-tdx` and `qemu-nvidia-gpu-tdx-runtime-rs` - GPU with Intel TDX (amd64)
 
-The RuntimeClasses select on `nvidia.com/cc.ready.state`, the label the NVIDIA GPU
-Operator sets, so a node serves either the plain or the confidential handlers
-depending on the mode its GPUs are in. See
+The RuntimeClasses select on `nvidia.com/cc.ready.state`, the label
+kata-device-provisioner sets, so a node serves either the plain or the
+confidential handlers depending on the mode its GPUs are in. See
 [NVIDIA GPU passthrough and Kata QEMU](use-cases/NVIDIA-GPU-passthrough-and-Kata-QEMU.md)
 for the full setup.
 
@@ -1564,8 +1580,7 @@ Use `affinity` when you need more granular scheduling controls than
 `nodeSelector` alone. `nodeSelector` only matches exact key/value pairs on a
 node; affinity gives you `matchExpressions` (e.g. `In`, `NotIn`) and rules
 about other pods on the same node. For example, you might want kata-deploy on
-nodes reserved for your platform team but *not* on nodes that run the GPU
-operator.
+nodes reserved for your platform team.
 
 !!! info "`nodeAffinity` selects nodes in both modes; pod affinity only in `daemonset` mode"
     `affinity.nodeAffinity` is the match-expression form of `nodeSelector` and, like
@@ -1595,15 +1610,6 @@ affinity:
               operator: In
               values:
                 - platform-team
-  podAntiAffinity:
-    requiredDuringSchedulingIgnoredDuringExecution:
-      - labelSelector:
-          matchExpressions:
-            - key: app
-              operator: In
-              values:
-                - gpu-operator
-        topologyKey: kubernetes.io/hostname
 ```
 
 When `node-feature-discovery.enabled=true`, the chart also merges in a
