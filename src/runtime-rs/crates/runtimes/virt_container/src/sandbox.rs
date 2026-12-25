@@ -2667,8 +2667,7 @@ impl Sandbox for VirtSandbox {
         } else {
             None
         };
-        let exit_status =
-            exit_or_torn_down(cm.wait_process(&process_id), &self.torn_down).await?;
+        let exit_status = exit_or_torn_down(cm.wait_process(&process_id), &self.torn_down).await?;
         info!(sl!(), "container process exited with {:?}", exit_status);
 
         let cid = process_id.container_id();
