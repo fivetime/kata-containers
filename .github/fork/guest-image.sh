@@ -40,6 +40,12 @@ mkfs.erofs -zlz4hc -Enoinline_data "$work/new" "$work/root" >/dev/null
 mb=$((($(stat -c %s "$work/new") + 1048575) / 1048576))
 dd if="$image" of="$new" bs=512 count=$start status=none
 cat "$work/new" >>"$new"
-truncate -s $(((start / 2048 + mb + 1) * 1048576)) "$new"
+# A VMM that gives the guest the image as persistent memory takes one whose
+# size is a multiple of 2 MiB only: Cloud Hypervisor refuses another, and the
+# guest of QEMU finds no root.
+total=$((start / 2048 + mb + 1))
+total=$(((total + 1) / 2 * 2))
+truncate -s $((total * 1048576)) "$new"
 printf 'label: dos\nstart=%d, size=%d, type=83, bootable\n' $start $((mb * 2048)) |
 	sfdisk -q --no-reread "$new"
+test $(($(stat -c %s "$new") % 2097152)) = 0
