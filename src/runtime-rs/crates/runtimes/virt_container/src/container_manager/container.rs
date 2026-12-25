@@ -1114,6 +1114,22 @@ impl Container {
         let config =
             hypervisor::device::device_manager::get_block_device_info(&device_manager).await;
         validate_agent_capability(&details, &config.block_device_driver)?;
+        // Nova Kata (ADR-052): a VM that arrived with its devices (Cloud
+        // Hypervisor) has the volumes of its creation plan plugged, and
+        // none of them was bound when its container was made here, before
+        // the VM came. The first request for one, which is the plan's own,
+        // binds it to the VMM's disk as a creation would have.
+        if !inner.live_volumes.contains_key(&request.request_id)
+            && receives_devices(&self.spec, &*self.resource_manager.config().await)
+            && super::live_volume_created::parse_initial(&self.config.container_id, &self.spec)?
+                .contains(&request)
+        {
+            let mut received = super::live_volume_created::audit_initial(vec![request.clone()])?;
+            inner
+                .live_volumes
+                .insert(request.request_id.clone(), received.remove(0));
+            self.bind_native_volume(&mut inner, &request).await?;
+        }
         if paused {
             super::live_volume::validate_paused_verification(
                 inner.live_volumes.get(&request.request_id),
@@ -1187,59 +1203,7 @@ impl Container {
                     created: false,
                 },
             );
-            let mut mount = oci::Mount::default();
-            mount.set_typ(Some("directvol".into()));
-            mount.set_source(Some(request.source.clone().into()));
-            mount.set_destination(request.destination.clone().into());
-            mount.set_options(Some(vec![
-                "rbind".into(),
-                if request.readonly {
-                    "ro".into()
-                } else {
-                    "rw".into()
-                },
-            ]));
-            let mut spec = oci::Spec::default();
-            spec.set_mounts(Some(vec![mount]));
-            let volumes = self
-                .resource_manager
-                .handler_volumes(&self.config.container_id, &spec)
-                .await?;
-            // Retain every native result for normal container cleanup even if the
-            // following shape/descriptor checks fail.
-            inner.volumes.extend(volumes.iter().cloned());
-            if volumes.len() != 1 {
-                return Err(anyhow!(
-                    "volume_update_pending: unexpected native volume result"
-                ));
-            }
-            let volume = volumes[0].clone();
-            inner
-                .live_volumes
-                .get_mut(&request.request_id)
-                .unwrap()
-                .volume = Some(volume.clone());
-            let storage = volume.get_storage()?;
-            if storage.len() != 1
-                || !matches!(storage[0].driver.as_str(), "blk" | "scsi")
-                || storage[0].source.is_empty()
-                || volume.get_device_id()?.is_none()
-            {
-                return Err(anyhow!(
-                    "volume_update_pending: unsupported native device descriptor"
-                ));
-            }
-            let device = agent::types::Device {
-                id: storage[0].source.clone(),
-                field_type: storage[0].driver.clone(),
-                container_path: request.destination.clone(),
-                ..Default::default()
-            };
-            inner
-                .live_volumes
-                .get_mut(&request.request_id)
-                .unwrap()
-                .device = Some(device);
+            self.bind_native_volume(&mut inner, &request).await?;
         }
         let device = inner.live_volumes[&request.request_id]
             .device
@@ -1257,6 +1221,70 @@ impl Container {
             })
             .await
             .context("agent attach live volume")?;
+        Ok(())
+    }
+
+    /// The native volume and the agent's descriptor of a reserved live
+    /// volume: the device manager plugs the volume's device, or (a VM that
+    /// arrived with it, ADR-052) binds the one the VMM has.
+    async fn bind_native_volume(
+        &self,
+        inner: &mut ContainerInner,
+        request: &super::live_volume::BlockAttach,
+    ) -> Result<()> {
+        let mut mount = oci::Mount::default();
+        mount.set_typ(Some("directvol".into()));
+        mount.set_source(Some(request.source.clone().into()));
+        mount.set_destination(request.destination.clone().into());
+        mount.set_options(Some(vec![
+            "rbind".into(),
+            if request.readonly {
+                "ro".into()
+            } else {
+                "rw".into()
+            },
+        ]));
+        let mut spec = oci::Spec::default();
+        spec.set_mounts(Some(vec![mount]));
+        let volumes = self
+            .resource_manager
+            .handler_volumes(&self.config.container_id, &spec)
+            .await?;
+        // Retain every native result for normal container cleanup even if the
+        // following shape/descriptor checks fail.
+        inner.volumes.extend(volumes.iter().cloned());
+        if volumes.len() != 1 {
+            return Err(anyhow!(
+                "volume_update_pending: unexpected native volume result"
+            ));
+        }
+        let volume = volumes[0].clone();
+        inner
+            .live_volumes
+            .get_mut(&request.request_id)
+            .unwrap()
+            .volume = Some(volume.clone());
+        let storage = volume.get_storage()?;
+        if storage.len() != 1
+            || !matches!(storage[0].driver.as_str(), "blk" | "scsi")
+            || storage[0].source.is_empty()
+            || volume.get_device_id()?.is_none()
+        {
+            return Err(anyhow!(
+                "volume_update_pending: unsupported native device descriptor"
+            ));
+        }
+        let device = agent::types::Device {
+            id: storage[0].source.clone(),
+            field_type: storage[0].driver.clone(),
+            container_path: request.destination.clone(),
+            ..Default::default()
+        };
+        inner
+            .live_volumes
+            .get_mut(&request.request_id)
+            .unwrap()
+            .device = Some(device);
         Ok(())
     }
 

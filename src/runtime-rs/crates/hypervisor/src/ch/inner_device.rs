@@ -68,6 +68,16 @@ impl CloudHypervisorInner {
                 net.config.host_dev_name
             );
         }
+        // Nova Kata (ADR-052): a VM that arrived by a live migration has
+        // its disks with it. One of them is not added again, nor given a
+        // new place in the VMM's tree: it is bound to the VMM's own.
+        if self.incoming.is_some() && self.state == VmmState::VmRunning {
+            if let DeviceType::BlockModern(block) = &device {
+                if self.bind_received_disk(block).await? {
+                    return Ok(device);
+                }
+            }
+        }
         // Nova Kata (ADR-064). Before the VMM runs its launch does this.
         self.admit(&device).await?;
 
@@ -264,6 +274,40 @@ impl CloudHypervisorInner {
         }
 
         Ok(DeviceType::Vfio(vfio_device))
+    }
+
+    /// Nova Kata (ADR-052): whether the VM received has a disk at the
+    /// device's path. It then is the device: the VMM's name of it removes
+    /// or grows it, and its PCI address is what the guest's agent knows it
+    /// by. More than one disk at the path, or one of another mode, is
+    /// refused.
+    async fn bind_received_disk(&mut self, device: &Arc<Mutex<BlockDeviceModern>>) -> Result<bool> {
+        let (device_id, path, readonly) = {
+            let device = device.lock().await;
+            (
+                device.device_id.clone(),
+                device.config.path_on_host.clone(),
+                device.config.is_readonly,
+            )
+        };
+        if self.device_ids.contains_key(&device_id) {
+            return Ok(false);
+        }
+        let info = cloud_hypervisor_vm_info(&self.api_socket)
+            .await
+            .context("read the disks of the VM received")?;
+        let (id, bdf) = match super::migration::received_disk(&info, &path, readonly)? {
+            Some(found) => found,
+            None => return Ok(false),
+        };
+        let pci_path = Self::clh_pci_info_to_path(bdf.as_str())?;
+        info!(
+            sl!(),
+            "{} is the disk {} the VM arrived with, at {}", path, id, bdf
+        );
+        self.device_ids.insert(device_id, id);
+        device.lock().await.config.pci_path = Some(pci_path);
+        Ok(true)
     }
 
     async fn inner_remove_device(&mut self, device_id: &str) -> Result<()> {
