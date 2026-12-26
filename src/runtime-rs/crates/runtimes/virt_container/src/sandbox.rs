@@ -21,7 +21,7 @@ use common::{
     types::DEFAULT_SHM_SIZE,
 };
 use common::{
-    types::{SandboxConfig, SandboxExitInfo, SandboxStatus},
+    types::{ProcessExitStatus, SandboxConfig, SandboxExitInfo, SandboxStatus},
     ContainerManager, Sandbox, SandboxNetworkEnv,
 };
 
@@ -211,6 +211,9 @@ pub struct VirtSandbox {
     rescan_lock: Arc<Mutex<()>>,
     cleanup_steps: Arc<Mutex<CleanupSteps>>,
     shutdown_started: Arc<AtomicBool>,
+    // Cancelled when shutdown() has torn the sandbox down: from then on no
+    // process in the guest is left that could exit.
+    torn_down: CancellationToken,
     teardown_started: Arc<AtomicBool>,
     /// The guest has exports mounted that it is to unmount at the end.
     has_exports: Arc<AtomicBool>,
@@ -258,6 +261,29 @@ impl<'a> PendingExit<'a> {
 impl Drop for PendingExit<'_> {
     fn drop(&mut self) {
         self.0.send_replace(false);
+    }
+}
+
+/// The exit of the sandbox container, or an unknown one once the sandbox is
+/// torn down under it. A process that was started ends its wait when the VM
+/// goes; one that was only created has no wait in the guest, and Shutdown
+/// without a Kill before it would be left behind this one for good.
+async fn exit_or_torn_down(
+    exit: impl std::future::Future<Output = Result<ProcessExitStatus>>,
+    torn_down: &CancellationToken,
+) -> Result<ProcessExitStatus> {
+    tokio::select! {
+        biased;
+        exit_status = exit => exit_status,
+        _ = torn_down.cancelled() => {
+            info!(
+                sl!(),
+                "the sandbox is torn down, its container has no exit to wait for"
+            );
+            let mut exit_status = ProcessExitStatus::new();
+            exit_status.update_exit_code(UNKNOWN_EXIT_STATUS);
+            Ok(exit_status)
+        }
     }
 }
 
@@ -477,6 +503,7 @@ impl VirtSandbox {
             rescan_lock: Arc::new(Mutex::new(())),
             cleanup_steps: Arc::new(Mutex::new(CleanupSteps::default())),
             shutdown_started: Arc::new(AtomicBool::new(false)),
+            torn_down: CancellationToken::new(),
             teardown_started: Arc::new(AtomicBool::new(false)),
             has_exports: Arc::new(AtomicBool::new(false)),
             publishing_exit: Arc::new(Mutex::new(())),
@@ -2364,6 +2391,10 @@ impl Sandbox for VirtSandbox {
                 sandbox.agent.stop().await;
 
                 // The service loop must see a queued exit before Shutdown.
+                // A sandbox container that was created and never started,
+                // nor killed, has nothing waiting on the agent for it, and
+                // its wait would hold the lock for good.
+                sandbox.torn_down.cancel();
                 drop(sandbox.publishing_exit.lock().await);
                 let sender = sandbox.msg_sender.lock().await;
                 if let Err(e) = sender.send(Message::new(Action::Shutdown)).await {
@@ -2608,7 +2639,7 @@ impl Sandbox for VirtSandbox {
         } else {
             None
         };
-        let exit_status = cm.wait_process(&process_id).await?;
+        let exit_status = exit_or_torn_down(cm.wait_process(&process_id), &self.torn_down).await?;
         info!(sl!(), "container process exited with {:?}", exit_status);
 
         let cid = process_id.container_id();
@@ -2926,6 +2957,7 @@ impl Persist for VirtSandbox {
             rescan_lock: Arc::new(Mutex::new(())),
             cleanup_steps: Arc::new(Mutex::new(CleanupSteps::default())),
             shutdown_started: Arc::new(AtomicBool::new(false)),
+            torn_down: CancellationToken::new(),
             teardown_started: Arc::new(AtomicBool::new(false)),
             has_exports: Arc::new(AtomicBool::new(false)),
             publishing_exit: Arc::new(Mutex::new(())),
@@ -3049,6 +3081,36 @@ mod stop_vm_tests {
                 Ok(())
             })
         }
+    }
+
+    #[tokio::test]
+    async fn a_torn_down_sandbox_ends_the_wait_for_a_container_never_started() {
+        let torn_down = CancellationToken::new();
+        let never = std::future::pending::<Result<ProcessExitStatus>>();
+        let wait = exit_or_torn_down(never, &torn_down);
+        tokio::pin!(wait);
+
+        assert!(timeout(Duration::from_millis(20), &mut wait).await.is_err());
+        torn_down.cancel();
+        let exit_status = timeout(Duration::from_secs(1), wait)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(exit_status.exit_code, UNKNOWN_EXIT_STATUS);
+        assert!(exit_status.exit_time.is_some());
+    }
+
+    #[tokio::test]
+    async fn an_exit_that_is_there_wins_over_the_teardown() {
+        let torn_down = CancellationToken::new();
+        torn_down.cancel();
+        let mut exited = ProcessExitStatus::new();
+        exited.update_exit_code(7);
+
+        let exit_status = exit_or_torn_down(std::future::ready(Ok(exited)), &torn_down)
+            .await
+            .unwrap();
+        assert_eq!(exit_status.exit_code, 7);
     }
 
     #[tokio::test]
