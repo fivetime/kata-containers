@@ -596,12 +596,21 @@ pub struct VmInfo {
     pub state: State,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memory_actual_size: Option<u64>,
+    /// Nova Kata (ADR-052): the VMM's devices by its names of them, with
+    /// the PCI address of each that has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub device_tree: Option<std::collections::HashMap<String, PciDeviceNode>>,
+    pub device_tree: Option<std::collections::HashMap<String, DeviceNode>>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct PciDeviceNode {
+/// A node of the VMM's device tree, as much as is read of it.
+#[derive(Clone, Default, Debug, Serialize, Deserialize)]
+pub struct DeviceNode {
+    pub id: String,
+    /// The node this one is a part of: a virtio device's is its PCI device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    /// `<segment>:<bus>:<device>.<function>`, as a device add answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pci_bdf: Option<String>,
 }
 

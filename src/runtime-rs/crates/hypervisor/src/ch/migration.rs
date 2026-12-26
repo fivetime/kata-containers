@@ -739,9 +739,199 @@ impl CloudHypervisorInner {
     }
 }
 
+/// Nova Kata (ADR-052): the VMM's name and PCI address of the one disk the
+/// VM has at `path`; None when it has none there.
+pub(super) fn received_disk(
+    info: &ch_config::VmInfo,
+    path: &str,
+    readonly: bool,
+    bound: &std::collections::HashMap<String, String>,
+) -> Result<Option<(String, String)>> {
+    let disks: Vec<_> = info
+        .config
+        .disks
+        .iter()
+        .flatten()
+        .filter(|disk| disk.path.as_deref() == Some(std::path::Path::new(path)))
+        .collect();
+    let disk = match disks.as_slice() {
+        [] => return Ok(None),
+        [disk] => disk,
+        _ => {
+            return Err(anyhow!(
+                "volume_update_conflict: the VM received has {} disks at {}",
+                disks.len(),
+                path
+            ))
+        }
+    };
+    if disk.readonly != readonly {
+        return Err(anyhow!(
+            "volume_update_conflict: the VM received has {} in another mode",
+            path
+        ));
+    }
+    let id = disk
+        .id
+        .clone()
+        .ok_or_else(|| anyhow!("volume_update_conflict: the VMM has no name for {}", path))?;
+    // One disk is one device: removing either of two bound to it would
+    // unplug the other's.
+    if bound.values().any(|name| name == &id) {
+        return Err(anyhow!(
+            "volume_update_conflict: the disk {} at {} is another device's",
+            id,
+            path
+        ));
+    }
+    // The address is that of the disk's PCI device, the node the disk's
+    // own is a part of.
+    let bdf = info
+        .device_tree
+        .as_ref()
+        .and_then(|tree| {
+            let node = tree.get(&id)?;
+            match &node.pci_bdf {
+                Some(bdf) => Some(bdf.clone()),
+                None => tree.get(node.parent.as_ref()?)?.pci_bdf.clone(),
+            }
+        })
+        .ok_or_else(|| {
+            anyhow!(
+                "volume_update_conflict: the VMM has no PCI address for {}",
+                id
+            )
+        })?;
+    Ok(Some((id, bdf)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // What the VMM answers of a VM it received: its disks in the
+    // configuration, their PCI addresses in the device tree.
+    fn received(disks: &[(&str, &str, bool)], pci: &[(&str, Option<&str>)]) -> ch_config::VmInfo {
+        let mut info = ch_config::VmInfo::default();
+        info.config.disks = Some(
+            disks
+                .iter()
+                .map(|(path, id, readonly)| ch_config::DiskConfig {
+                    path: Some(path.into()),
+                    id: Some((*id).into()),
+                    readonly: *readonly,
+                    ..Default::default()
+                })
+                .collect(),
+        );
+        info.device_tree = Some(
+            pci.iter()
+                .map(|(id, _)| {
+                    (
+                        (*id).to_string(),
+                        ch_config::DeviceNode {
+                            id: (*id).into(),
+                            parent: Some(format!("_virtio-pci-{id}")),
+                            pci_bdf: None,
+                        },
+                    )
+                })
+                .chain(pci.iter().map(|(id, bdf)| {
+                    (
+                        format!("_virtio-pci-{id}"),
+                        ch_config::DeviceNode {
+                            id: format!("_virtio-pci-{id}"),
+                            parent: None,
+                            pci_bdf: bdf.map(Into::into),
+                        },
+                    )
+                }))
+                .collect(),
+        );
+        info
+    }
+
+    #[test]
+    fn a_disk_the_vm_arrived_with_is_found_by_its_path() {
+        let none = std::collections::HashMap::new();
+        let info = received(
+            &[("/dev/a", "_disk3", false), ("/dev/b", "_disk4", true)],
+            &[
+                ("_disk3", Some("0000:00:07.0")),
+                ("_disk4", Some("0000:00:08.0")),
+            ],
+        );
+        assert_eq!(
+            received_disk(&info, "/dev/a", false, &none).unwrap(),
+            Some(("_disk3".into(), "0000:00:07.0".into()))
+        );
+        assert_eq!(
+            received_disk(&info, "/dev/b", true, &none).unwrap(),
+            Some(("_disk4".into(), "0000:00:08.0".into()))
+        );
+        // A disk the VM has not is one to add.
+        assert_eq!(received_disk(&info, "/dev/c", false, &none).unwrap(), None);
+    }
+
+    #[test]
+    fn a_disk_the_vm_arrived_with_is_not_guessed() {
+        let none = std::collections::HashMap::new();
+        // Another mode than the volume's.
+        let info = received(
+            &[("/dev/a", "_disk3", true)],
+            &[("_disk3", Some("0000:00:07.0"))],
+        );
+        assert!(received_disk(&info, "/dev/a", false, &none).is_err());
+        // Two disks of one path.
+        let info = received(
+            &[("/dev/a", "_disk3", false), ("/dev/a", "_disk4", false)],
+            &[
+                ("_disk3", Some("0000:00:07.0")),
+                ("_disk4", Some("0000:00:08.0")),
+            ],
+        );
+        assert!(received_disk(&info, "/dev/a", false, &none).is_err());
+        // A disk that is another device's already.
+        let info = received(
+            &[("/dev/a", "_disk3", false)],
+            &[("_disk3", Some("0000:00:07.0"))],
+        );
+        let taken = std::collections::HashMap::from([("other".to_string(), "_disk3".to_string())]);
+        assert!(received_disk(&info, "/dev/a", false, &taken).is_err());
+        let free = std::collections::HashMap::from([("other".to_string(), "_disk4".to_string())]);
+        assert!(received_disk(&info, "/dev/a", false, &free)
+            .unwrap()
+            .is_some());
+        // No PCI address: the guest's agent could not be told where it is.
+        let info = received(&[("/dev/a", "_disk3", false)], &[("_disk3", None)]);
+        assert!(received_disk(&info, "/dev/a", false, &none).is_err());
+        let mut info = received(&[("/dev/a", "_disk3", false)], &[]);
+        assert!(received_disk(&info, "/dev/a", false, &none).is_err());
+        info.device_tree = None;
+        assert!(received_disk(&info, "/dev/a", false, &none).is_err());
+    }
+
+    #[test]
+    fn the_device_tree_of_the_vmm_reads() {
+        // As Cloud Hypervisor v55.0 writes it in the information of a VM;
+        // null of a VM that is not created.
+        type Tree = Option<std::collections::HashMap<String, ch_config::DeviceNode>>;
+        let tree: Tree = serde_json::from_value(serde_json::json!({
+            "_disk3": {"id": "_disk3", "resources": [], "parent": "_virtio-pci-_disk3",
+                       "children": []},
+            "_virtio-pci-_disk3": {"id": "_virtio-pci-_disk3", "resources": [],
+                                   "children": ["_disk3"], "pci_bdf": "0000:00:06.0"},
+        }))
+        .unwrap();
+        let tree = tree.unwrap();
+        assert_eq!(tree["_disk3"].pci_bdf, None);
+        assert_eq!(tree["_disk3"].parent.as_deref(), Some("_virtio-pci-_disk3"));
+        let pci = &tree["_virtio-pci-_disk3"];
+        assert_eq!(pci.pci_bdf.as_deref(), Some("0000:00:06.0"));
+        assert_eq!(pci.parent, None);
+        let tree: Tree = serde_json::from_value(serde_json::Value::Null).unwrap();
+        assert!(tree.is_none());
+    }
 
     fn frame(word: u16, length: u64) -> Vec<u8> {
         let mut bytes = vec![0u8; HEADER];
