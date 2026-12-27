@@ -72,6 +72,7 @@ pub struct CloudHypervisorInner {
     pub(crate) bridge: Option<tokio::task::AbortHandle>,
     pub(crate) migration_tasks: Vec<JoinHandle<()>>,
     /// The disks, by path, the VM should arrive with and none was bound of.
+    /// The root and passed-through volumes are never bound and stay here.
     pub(crate) awaited_disks: std::collections::HashSet<String>,
 
     /// Nova Kata (ADR-064): the host user of the VMM, held as long as the

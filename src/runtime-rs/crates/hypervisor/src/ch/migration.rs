@@ -903,6 +903,28 @@ mod tests {
     }
 
     #[test]
+    fn the_disks_a_source_announced_are_awaited() {
+        let disks = || vec![("/dev/a".to_string(), false), ("/dev/b".to_string(), true)];
+        let mut ch = CloudHypervisorInner::default();
+        assert!(ch.migration_admit_disks(disks()).is_err());
+        assert!(ch.awaited_disks.is_empty());
+
+        ch.set_incoming(Some(MigrateIn {
+            version: 1,
+            source_generation: String::new(),
+            uri: "tcp:127.0.0.1:1".to_string(),
+            blocks: vec![],
+            networks: vec![],
+            paused: false,
+            tls: false,
+        }));
+        ch.migration_admit_disks(disks()).unwrap();
+        assert!(refuse_missing_disk(&ch.awaited_disks, "/dev/a").is_err());
+        assert!(refuse_missing_disk(&ch.awaited_disks, "/dev/b").is_err());
+        refuse_missing_disk(&ch.awaited_disks, "/dev/c").unwrap();
+    }
+
+    #[test]
     fn a_disk_the_vm_arrived_with_is_not_guessed() {
         let none = std::collections::HashMap::new();
         // Another mode than the volume's.
