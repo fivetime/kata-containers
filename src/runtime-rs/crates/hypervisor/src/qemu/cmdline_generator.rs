@@ -4,7 +4,7 @@
 //
 
 use crate::device::topology::{TopologyPortDevice, DEFAULT_PCIE_ROOT_BUS};
-use crate::qemu::block_source::{block_fd_opaque, prepare_block_source};
+use crate::qemu::block_source::{block_fd_opaque, needs_lock, prepare_block_source};
 use crate::qemu::qmp::get_qmp_socket_path;
 use crate::utils::{
     chown_to_parent, clear_cloexec, create_vhost_net_fds, open_named_tuntap, uses_native_ccw_bus,
@@ -1050,6 +1050,7 @@ struct BlockBackend {
     cache_direct: bool,
     cache_no_flush: bool,
     read_only: bool,
+    locking: bool,
     discard_unmap: bool,
 }
 
@@ -1091,6 +1092,7 @@ impl BlockBackend {
             cache_direct,
             cache_no_flush: false,
             read_only: true,
+            locking: true,
             discard_unmap: false,
         }
     }
@@ -1125,6 +1127,11 @@ impl BlockBackend {
         self
     }
 
+    fn set_locking(&mut self, locking: bool) -> &mut Self {
+        self.locking = locking;
+        self
+    }
+
     #[allow(dead_code)]
     fn set_discard_unmap(&mut self, discard_unmap: bool) -> &mut Self {
         self.discard_unmap = discard_unmap;
@@ -1150,6 +1157,13 @@ impl BlockBackend {
             "{prefix}read-only={}",
             if self.read_only { "on" } else { "off" }
         ));
+        // Cloud Hypervisor locks all of a disk it reads, the bytes QEMU keeps
+        // its own locks in included, and QEMU then takes the file for one in
+        // use. force-share does not help: QEMU still looks for the lock of a
+        // writer.
+        if !self.locking {
+            params.push(format!("{prefix}locking=off"));
+        }
         if self.discard_unmap {
             params.push(format!("{prefix}discard=unmap"));
         }
@@ -1200,10 +1214,12 @@ fn block_backend_node(
     source: &BlockSourceFormat,
     is_direct: bool,
     is_readonly: bool,
+    is_regular_file: bool,
     discard_unmap: bool,
 ) -> Box<dyn ToQemuParams> {
     let mut backend = BlockBackend::new(device_id, path, is_direct);
     backend.set_read_only(is_readonly);
+    backend.set_locking(needs_lock(is_readonly, is_regular_file));
     backend.set_discard_unmap(discard_unmap);
 
     if matches!(source, BlockSourceFormat::Vmdk(_)) {
@@ -3519,21 +3535,22 @@ impl<'a> QemuCmdLine<'a> {
             return Err(anyhow!("duplicate QEMU block device ID {device_id}"));
         }
         let mut fdset_ids = Vec::new();
-        let path = prepare_block_source(path, source, is_readonly, is_direct, |file, label| {
-            let (path, fdset_id) =
-                self.add_block_source_fd(file, &block_fd_opaque(device_id, label))?;
-            fdset_ids.push(fdset_id);
-            Ok(path)
-        })?
-        .filename;
+        let prepared =
+            prepare_block_source(path, source, is_readonly, is_direct, |file, label| {
+                let (path, fdset_id) =
+                    self.add_block_source_fd(file, &block_fd_opaque(device_id, label))?;
+                fdset_ids.push(fdset_id);
+                Ok(path)
+            })?;
         self.block_fdsets.insert(device_id.to_string(), fdset_ids);
 
         let backend = block_backend_node(
             device_id,
-            &path,
+            &prepared.filename,
             source,
             is_direct,
             is_readonly,
+            prepared.is_regular_file,
             discard_unmap,
         );
         self.devices.push(backend);
@@ -4889,6 +4906,7 @@ mod tests {
             &BlockSourceFormat::Vmdk(vmdk),
             false,
             true,
+            true,
             false,
         );
 
@@ -4907,6 +4925,7 @@ mod tests {
             "file.filename=/dev/fdset/2"
         ));
         assert!(contains_param(&format_params[1..2], "file.read-only=on"));
+        assert!(contains_param(&format_params[1..2], "file.locking=off"));
         assert!(!format_params[1].contains("file.node-name="));
 
         let frontend = DeviceVirtioBlk::new("rootfs", VirtioBusType::Pci, None)
@@ -4914,6 +4933,33 @@ mod tests {
             .await
             .unwrap();
         assert!(contains_param(&frontend[1..2], "drive=image-rootfs"));
+    }
+
+    #[rstest]
+    #[case::image(true, true, true)]
+    #[case::writable_file(false, true, false)]
+    #[case::read_only_volume(true, false, false)]
+    #[case::writable_volume(false, false, false)]
+    #[actix_rt::test]
+    async fn test_only_a_read_only_file_is_not_locked(
+        #[case] is_readonly: bool,
+        #[case] is_regular_file: bool,
+        #[case] unlocked: bool,
+    ) {
+        let params = block_backend_node(
+            "blk0",
+            "/dev/fdset/1",
+            &BlockSourceFormat::Raw,
+            false,
+            is_readonly,
+            is_regular_file,
+            false,
+        )
+        .qemu_params()
+        .await
+        .unwrap();
+        assert_eq!(contains_param(&params[1..2], "locking=off"), unlocked);
+        assert_eq!(params[1].contains("locking="), unlocked);
     }
 
     #[rstest]
@@ -4949,6 +4995,7 @@ mod tests {
             args[0] == "-blockdev"
                 && args[1].contains("node-name=image-blk0")
                 && contains_param(&args[1..2], expected_param)
+                && contains_param(&args[1..2], "locking=off") == is_readonly
         }));
         assert!(!params.iter().any(|arg| arg.contains("auto-read-only=")));
 
