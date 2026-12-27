@@ -1150,6 +1150,14 @@ impl BlockBackend {
             "{prefix}read-only={}",
             if self.read_only { "on" } else { "off" }
         ));
+        // Cloud Hypervisor locks all of a disk it reads, the bytes QEMU keeps
+        // its own locks in included, and QEMU then takes the file for one in
+        // use. The guest image and the layers of a container image are shared
+        // by the VMs of a node, and nobody writes them. force-share does not
+        // help: QEMU still looks for the lock of a writer.
+        if self.read_only {
+            params.push(format!("{prefix}locking=off"));
+        }
         if self.discard_unmap {
             params.push(format!("{prefix}discard=unmap"));
         }
@@ -4869,6 +4877,7 @@ mod tests {
             "file.filename=/dev/fdset/2"
         ));
         assert!(contains_param(&format_params[1..2], "file.read-only=on"));
+        assert!(contains_param(&format_params[1..2], "file.locking=off"));
         assert!(!format_params[1].contains("file.node-name="));
 
         let frontend = DeviceVirtioBlk::new("rootfs", VirtioBusType::Pci, None)
@@ -4911,6 +4920,7 @@ mod tests {
             args[0] == "-blockdev"
                 && args[1].contains("node-name=image-blk0")
                 && contains_param(&args[1..2], expected_param)
+                && contains_param(&args[1..2], "locking=off") == is_readonly
         }));
         assert!(!params.iter().any(|arg| arg.contains("auto-read-only=")));
 
