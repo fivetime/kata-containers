@@ -35,6 +35,13 @@ pub(super) struct PreparedBlockSource {
     pub is_regular_file: bool,
 }
 
+/// The guest image and the layers of a container image are files that the VMs
+/// of a node share and nobody writes. A volume is a block device, and another
+/// VM of the node may write it: it is locked also by who only reads it.
+pub(super) fn needs_lock(is_readonly: bool, is_regular_file: bool) -> bool {
+    !(is_readonly && is_regular_file)
+}
+
 fn open_block_source(
     path: &str,
     is_readonly: bool,

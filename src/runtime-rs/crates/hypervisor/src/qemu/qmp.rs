@@ -4,7 +4,9 @@
 //
 
 use crate::device::pci_path::PciPath;
-use crate::qemu::block_source::{block_fd_node_name, block_fd_opaque, prepare_block_source};
+use crate::qemu::block_source::{
+    block_fd_node_name, block_fd_opaque, needs_lock, prepare_block_source,
+};
 use crate::qemu::cmdline_generator::{CcwSubChannel, DeviceVirtioNet, Netdev, QMP_SOCKET_FILE};
 use crate::utils::get_jailer_root;
 use crate::virtio_blk_modern::BlockSourceFormat;
@@ -1894,7 +1896,9 @@ impl Qmp {
             ),
             aio_max_batch: None,
             drop_cache: if !no_drop { None } else { Some(no_drop) },
-            locking: None,
+            // As in BlockBackend: shared with VMs of Cloud Hypervisor.
+            locking: (!needs_lock(is_readonly, prepared_source.is_regular_file))
+                .then_some(qapi_qmp::OnOffAuto::off),
             pr_manager: None,
             x_check_cache_dropped: None,
             filename: prepared_source.filename.clone(),
