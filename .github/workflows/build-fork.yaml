@@ -103,7 +103,9 @@ jobs:
               # With musl, as the shim is built: its constants are not those of glibc.
               cargo test --target x86_64-unknown-linux-musl $packages -p kata-sys-util --lib -- \
                 volume kubelet_sub_path test_update_block_device shim_mgmt trans convert \
-                network qmp read_only cold_plug_vmdk vmm_master_tid sandbox open_path hybrid_vsock vmm_jail ch::migration container_manager
+                network qmp read_only cold_plug_vmdk sandbox open_path hybrid_vsock vmm_jail ch::migration container_manager
+              # Dragonball is not one of the default features.
+              cargo test --target x86_64-unknown-linux-musl -p hypervisor --features dragonball --lib -- dragonball::
               cd ../agent
               make src/version.rs
               cargo fmt -- --check
