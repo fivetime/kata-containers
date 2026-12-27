@@ -175,8 +175,12 @@ impl DragonballInner {
     }
 
     pub(crate) async fn get_vmm_master_tid(&self) -> Result<u32> {
-        let master_tid = self.vmm_instance.get_vmm_master_tid();
-        Ok(master_tid)
+        // The callers keep the answer: 0 from before the thread runs would
+        // be the pid of the sandbox for good.
+        match self.vmm_instance.get_vmm_master_tid() {
+            0 => Err(anyhow!("the VMM thread does not run yet")),
+            master_tid => Ok(master_tid),
+        }
     }
 
     pub(crate) async fn get_ns_path(&self) -> Result<String> {

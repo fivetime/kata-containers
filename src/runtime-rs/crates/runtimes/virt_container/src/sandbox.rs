@@ -65,7 +65,7 @@ use kata_types::config::hypervisor::Hypervisor as HypervisorConfig;
 #[cfg(has_cloud_hypervisor)]
 use kata_types::config::hypervisor::HYPERVISOR_NAME_CH;
 use kata_types::config::hypervisor::{VIRTIO_BLK_CCW, VIRTIO_BLK_PCI};
-use kata_types::config::{hypervisor::Factory, TomlConfig};
+use kata_types::config::{hypervisor::Factory, TomlConfig, KATA_PATH};
 use kata_types::initdata::{calculate_initdata_digest, ProtectedPlatform};
 use kata_types::rootless::is_rootless;
 use oci_spec::runtime as oci;
@@ -227,7 +227,7 @@ pub struct VirtSandbox {
     created_netns: Option<String>,
     // Held from the snapshot to the write, so an older snapshot cannot
     // replace a newer one.
-    saving_state: Arc<Mutex<()>>,
+    saved_state: Arc<Mutex<SavedState>>,
     // What the state recorded for keep_abnormal when this sandbox was
     // restored. A failed cleanup saves the state again for its retry, and
     // sampling the configuration there would launder the reloaded file's
@@ -242,6 +242,28 @@ struct CleanupSteps {
     resources: bool,
     netns: bool,
     rootless_runtime_dir: bool,
+}
+
+// The state file of the sandbox. A shutdown can clean up while the sandbox
+// still starts, and the start saves after each of its steps: once the cleanup
+// has removed the file, a save must not make it again, nobody would remove it.
+#[derive(Default)]
+struct SavedState {
+    removed: bool,
+}
+
+impl SavedState {
+    fn write<T: serde::Serialize>(&self, root: &Path, state: &T, sid: &str) -> Result<()> {
+        if self.removed {
+            return Err(anyhow!("sandbox {sid} is cleaned up already"));
+        }
+        persist::to_disk_in(root, state, sid)
+    }
+
+    fn remove(&mut self, root: &Path, sid: &str) -> Result<()> {
+        self.removed = true;
+        persist::remove_from_disk_in(root, sid)
+    }
 }
 
 // Clears exit_pending on drop, so an error path cannot leave Wait hanging.
@@ -489,7 +511,7 @@ impl VirtSandbox {
             shm_size: sandbox_config.shm_size,
             config_path: sandbox_config.config_path.clone(),
             created_netns: sandbox_config.network_env.created_netns(),
-            saving_state: Arc::new(Mutex::new(())),
+            saved_state: Arc::new(Mutex::new(SavedState::default())),
             sandbox_config: Some(sandbox_config),
             factory: Some(factory),
             cancel_token,
@@ -2546,7 +2568,8 @@ impl Sandbox for VirtSandbox {
 
         if errors.is_empty() {
             // Everything the state recorded is gone now.
-            if let Err(e) = persist::remove_from_disk(&self.sid) {
+            let mut saved_state = self.saved_state.lock().await;
+            if let Err(e) = saved_state.remove(Path::new(KATA_PATH), &self.sid) {
                 warn!(sl!(), "failed to remove the sandbox state: {e:#}");
             }
             Ok(())
@@ -2843,7 +2866,7 @@ impl Persist for VirtSandbox {
 
     /// Save a state of Sandbox
     async fn save(&self) -> Result<Self::State> {
-        let _saving = self.saving_state.lock().await;
+        let saved_state = self.saved_state.lock().await;
         // A restored sandbox re-saves what the state said; see the field.
         let keep_abnormal = match self.restored_keep_abnormal {
             Some(recorded) => recorded,
@@ -2887,7 +2910,7 @@ impl Persist for VirtSandbox {
                 )),
             }?,
         };
-        persist::to_disk(&sandbox_state, &self.sid)?;
+        saved_state.write(Path::new(KATA_PATH), &sandbox_state, &self.sid)?;
         Ok(sandbox_state)
     }
     /// Restore Sandbox
@@ -2981,10 +3004,31 @@ impl Persist for VirtSandbox {
             vmm_process: Arc::new(RwLock::new(None)),
             config_path: sandbox_state.config_path,
             created_netns: sandbox_state.created_netns,
-            saving_state: Arc::new(Mutex::new(())),
+            saved_state: Arc::new(Mutex::new(SavedState::default())),
             restored_keep_abnormal: sandbox_state.keep_abnormal,
             migration: Arc::new(Mutex::new(MigrationState::default())),
         })
+    }
+}
+
+#[cfg(test)]
+mod saved_state_tests {
+    use super::*;
+
+    #[test]
+    fn a_save_after_the_cleanup_does_not_make_the_directory_again() {
+        let root = tempfile::tempdir().unwrap();
+        let mut saved_state = SavedState::default();
+
+        saved_state.write(root.path(), &1, "sid").unwrap();
+        saved_state.write(root.path(), &2, "sid").unwrap();
+        assert_eq!(persist::from_disk_in::<i32>(root.path(), "sid").unwrap(), 2);
+
+        saved_state.remove(root.path(), "sid").unwrap();
+        assert!(!root.path().join("sid").exists());
+
+        assert!(saved_state.write(root.path(), &3, "sid").is_err());
+        assert!(!root.path().join("sid").exists());
     }
 }
 
