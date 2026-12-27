@@ -1902,7 +1902,8 @@ impl Qmp {
             ),
             aio_max_batch: None,
             drop_cache: if !no_drop { None } else { Some(no_drop) },
-            locking: None,
+            // As in BlockBackend: shared with VMs of Cloud Hypervisor.
+            locking: is_readonly.then_some(qapi_qmp::OnOffAuto::off),
             pr_manager: None,
             x_check_cache_dropped: None,
             filename: prepared_source.filename.clone(),
