@@ -656,6 +656,13 @@ impl Persist for DragonballInner {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn test_vmm_master_tid_is_an_error_before_the_start() {
+        let (tx, _) = mpsc::channel(1);
+        let inner = DragonballInner::new(tx);
+        assert!(inner.get_vmm_master_tid().await.is_err());
+    }
+
     #[test]
     fn test_rootfs_partition_identity() {
         let image = crate::kernel_param::tests::rootfs_image();
