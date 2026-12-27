@@ -3499,12 +3499,13 @@ impl<'a> QemuCmdLine<'a> {
             return Err(anyhow!("duplicate QEMU block device ID {device_id}"));
         }
         let mut fdset_ids = Vec::new();
-        let prepared = prepare_block_source(path, source, is_readonly, is_direct, |file, label| {
-            let (path, fdset_id) =
-                self.add_block_source_fd(file, &block_fd_opaque(device_id, label))?;
-            fdset_ids.push(fdset_id);
-            Ok(path)
-        })?;
+        let prepared =
+            prepare_block_source(path, source, is_readonly, is_direct, |file, label| {
+                let (path, fdset_id) =
+                    self.add_block_source_fd(file, &block_fd_opaque(device_id, label))?;
+                fdset_ids.push(fdset_id);
+                Ok(path)
+            })?;
         self.block_fdsets.insert(device_id.to_string(), fdset_ids);
 
         let backend = block_backend_node(
