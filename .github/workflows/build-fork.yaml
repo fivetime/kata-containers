@@ -35,7 +35,9 @@ jobs:
       - name: Build
         run: |
           cp ci/install_yq.sh tools/packaging/static-build/kernel/
-          docker build -t kata-fork-kernel tools/packaging/static-build/kernel
+          docker build --build-context \
+            ubuntu:22.04=docker-image://public.ecr.aws/docker/library/ubuntu:22.04 \
+            -t kata-fork-kernel tools/packaging/static-build/kernel
           version=$(sed -n '/^  kernel:/,/version:/s/.*version: "\(.*\)"/\1/p' versions.yaml)
           docker run --rm -v "$PWD:/src" -w /src -e VERSION="$version" \
             -e DESTDIR=/src/kernel-out -e PREFIX=/opt/kata kata-fork-kernel bash -exc '

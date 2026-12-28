@@ -47,8 +47,9 @@ pub fn is_normal_oom_shutdown_error(err: &anyhow::Error) -> bool {
         }
     }
 
-    // Additionally, check the error message for specific substrings.
-    let error_string = err.to_string().to_lowercase();
+    // Additionally, check the error message for specific substrings, in its
+    // causes too: the outermost message is but the context of the call.
+    let error_string = format!("{err:#}").to_lowercase();
     NORMAL_OOM_SHUTDOWN_MESSAGES
         .iter()
         .any(|pattern| error_string.contains(&pattern.to_lowercase()))

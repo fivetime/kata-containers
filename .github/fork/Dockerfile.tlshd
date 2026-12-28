@@ -2,7 +2,7 @@
 # for NFS over TLS. From the distribution of the guest image, so that it fits
 # the libraries there. 1.3.0 or newer: older ones do not read the certificates
 # again for each handshake.
-FROM docker.io/library/ubuntu:26.04 AS package
+FROM public.ecr.aws/docker/library/ubuntu:26.04 AS package
 RUN apt-get -qq update && \
     apt-get -qq install -y --no-install-recommends ktls-utils >/dev/null && \
     dpkg --compare-versions "$(dpkg-query -W -f '${Version}' ktls-utils)" ge 1.3.0 && \
