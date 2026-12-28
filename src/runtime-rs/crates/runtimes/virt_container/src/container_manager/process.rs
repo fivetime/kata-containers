@@ -265,17 +265,17 @@ impl Process {
 
             info!(logger, "begin passfd io wait process");
             // An unknown exit must still trigger cleanup without reporting success.
-            let exit_code = match agent.wait_process(req).await {
+            let (exit_code, oom_killed) = match agent.wait_process(req).await {
                 Ok(ret) => {
                     info!(
                         logger,
                         "end passfd io wait process exit code {}", ret.status
                     );
-                    ret.status
+                    (ret.status, ret.oom_killed)
                 }
                 Err(e) => {
                     error!(logger, "failed to passfd io wait process {:?}", e);
-                    UNKNOWN_EXIT_STATUS
+                    (UNKNOWN_EXIT_STATUS, false)
                 }
             };
 
@@ -300,6 +300,7 @@ impl Process {
 
             let mut exit_status = exit_status.write().await;
             exit_status.update_exit_code(exit_code);
+            exit_status.oom_killed = oom_killed;
             drop(exit_status);
 
             let mut status = status.write().await;
@@ -459,16 +460,16 @@ impl Process {
             info!(logger, "begin wait process");
             // If wait_process fails (e.g., VM died), we still set status to Stopped
             // This ensures that subsequent Kill() calls see the process as already stopped and return success.
-            let exit_code = match agent.wait_process(req).await {
+            let (exit_code, oom_killed) = match agent.wait_process(req).await {
                 Ok(ret) => {
                     info!(logger, "end wait process exit code {}", ret.status);
-                    ret.status
+                    (ret.status, ret.oom_killed)
                 }
                 Err(e) => {
                     // Don't return early - continue to set status to Stopped.
                     // Use UNKNOWN_EXIT_STATUS (255) to match containerd's convention.
                     error!(logger, "failed to wait process {:?}", e);
-                    UNKNOWN_EXIT_STATUS
+                    (UNKNOWN_EXIT_STATUS, false)
                 }
             };
 
@@ -493,6 +494,7 @@ impl Process {
 
             let mut exit_status = exit_status.write().await;
             exit_status.update_exit_code(exit_code);
+            exit_status.oom_killed = oom_killed;
             drop(exit_status);
 
             let mut status = status.write().await;

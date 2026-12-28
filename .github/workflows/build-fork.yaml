@@ -103,7 +103,7 @@ jobs:
               # With musl, as the shim is built: its constants are not those of glibc.
               cargo test --target x86_64-unknown-linux-musl $packages -p kata-sys-util --lib -- \
                 volume kubelet_sub_path test_update_block_device shim_mgmt trans convert \
-                network qmp read_only cold_plug_vmdk sandbox open_path hybrid_vsock vmm_jail ch::migration container_manager
+                network qmp read_only cold_plug_vmdk sandbox open_path hybrid_vsock vmm_jail ch::migration container_manager oom::
               # Dragonball is not one of the default features.
               cargo test --target x86_64-unknown-linux-musl -p hypervisor --features dragonball --lib -- dragonball::
               cd ../agent
@@ -111,8 +111,8 @@ jobs:
               cargo fmt -- --check
               cargo clippy --features seccomp --all-targets -- -D warnings
               cargo test --features seccomp --bin kata-agent -- \
-                storage remove_container slow_ grow set_ownership test_is_signal test_sigset test_parse_sigtimedwait
-              cargo test -p rustjail --lib -- test_memswap_limit_value console::tests test_permissions_from_path'
+                storage remove_container slow_ grow set_ownership test_is_signal test_sigset test_parse_sigtimedwait oom
+              cargo test -p rustjail --lib -- test_memswap_limit_value console::tests test_permissions_from_path oom_kills'
 
       - name: Build
         run: |

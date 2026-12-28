@@ -36,7 +36,7 @@ pub async fn notify_oom(cid: &str, cg_dir: String) -> Result<Receiver<String>> {
 //   KEY1 VAL1\n
 fn get_value_from_cgroup(path: &Path, key: &str) -> Result<i64> {
     let content = fs::read_to_string(path)?;
-    info!(
+    debug!(
         sl(),
         "get_value_from_cgroup file: {:?}, content: {}", &path, &content
     );
@@ -49,6 +49,20 @@ fn get_value_from_cgroup(path: &Path, key: &str) -> Result<i64> {
         }
     }
     Ok(0)
+}
+
+/// Whether a process of the memory cgroup at `cg_dir` was OOM killed.
+pub fn oom_killed(cg_dir: &str) -> bool {
+    let file = if cgroups::hierarchies::is_cgroup2_unified_mode() {
+        "memory.events"
+    } else {
+        "memory.oom_control"
+    };
+    oom_kills(&Path::new(cg_dir).join(file))
+}
+
+fn oom_kills(path: &Path) -> bool {
+    get_value_from_cgroup(path, "oom_kill").unwrap_or(0) > 0
 }
 
 // notify_on_oom returns channel on which you can expect event about OOM,
@@ -103,12 +117,12 @@ async fn register_memory_event_v2(
 
         while let Some(event_or_error) = stream.next().await {
             let event = event_or_error.unwrap();
-            info!(
+            debug!(
                 sl(),
                 "container[{}] get event for container: {:?}", &containere_id, &event
             );
             // info!("is1: {}", event.wd == wd1);
-            info!(sl(), "event.wd: {:?}", event.wd);
+            debug!(sl(), "event.wd: {:?}", event.wd);
 
             if event.wd == ev_wd {
                 let oom = get_value_from_cgroup(&event_control_path, "oom_kill");
@@ -210,4 +224,20 @@ async fn register_memory_event(
     });
 
     Ok(receiver)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oom_kills_are_those_of_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memory.events");
+        assert!(!oom_kills(&path));
+        fs::write(&path, "low 0\nhigh 0\nmax 9\noom 1\noom_kill 0\n").unwrap();
+        assert!(!oom_kills(&path));
+        fs::write(&path, "low 0\nhigh 0\nmax 9\noom 1\noom_kill 2\n").unwrap();
+        assert!(oom_kills(&path));
+    }
 }
