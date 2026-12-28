@@ -36,7 +36,7 @@ pub async fn notify_oom(cid: &str, cg_dir: String) -> Result<Receiver<String>> {
 //   KEY1 VAL1\n
 fn get_value_from_cgroup(path: &Path, key: &str) -> Result<i64> {
     let content = fs::read_to_string(path)?;
-    info!(
+    debug!(
         sl(),
         "get_value_from_cgroup file: {:?}, content: {}", &path, &content
     );
@@ -117,12 +117,12 @@ async fn register_memory_event_v2(
 
         while let Some(event_or_error) = stream.next().await {
             let event = event_or_error.unwrap();
-            info!(
+            debug!(
                 sl(),
                 "container[{}] get event for container: {:?}", &containere_id, &event
             );
             // info!("is1: {}", event.wd == wd1);
-            info!(sl(), "event.wd: {:?}", event.wd);
+            debug!(sl(), "event.wd: {:?}", event.wd);
 
             if event.wd == ev_wd {
                 let oom = get_value_from_cgroup(&event_control_path, "oom_kill");
