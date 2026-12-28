@@ -168,7 +168,7 @@ jobs:
           kernel kernel-dragonball-experimental "-dragonball-experimental" "-dragonball" $K kernel-dragonball.config
           ls -l /w/tarballs
           EOF
-          docker run --rm -v "$PWD:/w" alpine:3.22 sh -e /w/swap.sh
+          docker run --rm -v "$PWD:/w" public.ecr.aws/docker/library/alpine:3.22 sh -e /w/swap.sh
           for c in shim-v2-rust rootfs-image cloud-hypervisor; do
             diff <(zstd -dc "orig/kata-static-$c.tar.zst" | tar -tf - | sort) \
                  <(zstd -dc "tarballs/kata-static-$c.tar.zst" | tar -tf - | sort)
@@ -211,5 +211,5 @@ jobs:
       - name: Clean up
         if: always()
         run: |
-          docker run --rm -v "$PWD:/w" alpine:3.22 rm -rf /w/tree /w/tarballs /w/orig /w/dl /w/swap.sh || true
+          docker run --rm -v "$PWD:/w" public.ecr.aws/docker/library/alpine:3.22 rm -rf /w/tree /w/tarballs /w/orig /w/dl /w/swap.sh || true
           docker rmi "${IMAGE}:${{ steps.what.outputs.tag }}" 2>/dev/null || true
