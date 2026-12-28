@@ -51,6 +51,20 @@ fn get_value_from_cgroup(path: &Path, key: &str) -> Result<i64> {
     Ok(0)
 }
 
+/// Whether a process of the memory cgroup at `cg_dir` was OOM killed.
+pub fn oom_killed(cg_dir: &str) -> bool {
+    let file = if cgroups::hierarchies::is_cgroup2_unified_mode() {
+        "memory.events"
+    } else {
+        "memory.oom_control"
+    };
+    oom_kills(&Path::new(cg_dir).join(file))
+}
+
+fn oom_kills(path: &Path) -> bool {
+    get_value_from_cgroup(path, "oom_kill").unwrap_or(0) > 0
+}
+
 // notify_on_oom returns channel on which you can expect event about OOM,
 // if process died without OOM this channel will be closed.
 pub async fn notify_on_oom_v2(containere_id: &str, cg_dir: String) -> Result<Receiver<String>> {
@@ -210,4 +224,20 @@ async fn register_memory_event(
     });
 
     Ok(receiver)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oom_kills_are_those_of_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memory.events");
+        assert!(!oom_kills(&path));
+        fs::write(&path, "low 0\nhigh 0\nmax 9\noom 1\noom_kill 0\n").unwrap();
+        assert!(!oom_kills(&path));
+        fs::write(&path, "low 0\nhigh 0\nmax 9\noom 1\noom_kill 2\n").unwrap();
+        assert!(oom_kills(&path));
+    }
 }

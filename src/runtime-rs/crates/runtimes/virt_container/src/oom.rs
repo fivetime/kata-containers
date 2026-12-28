@@ -16,12 +16,16 @@
 //! sandbox's watcher while the bundle a container was created with is the
 //! container manager's to know.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 
+use anyhow::{Context, Result};
+use common::message::{Action, Message};
+use containerd_shim_protos::events::task::TaskOOM;
 use kata_types::annotations::crio;
 use oci_spec::runtime as oci;
-use tokio::sync::RwLock;
+use tokio::sync::{mpsc::Sender, Mutex, RwLock};
 
 const OOM_FILE_NAME: &str = "oom";
 
@@ -29,6 +33,8 @@ const OOM_FILE_NAME: &str = "oom";
 #[derive(Default)]
 pub struct CrioOomNotifier {
     bundles: RwLock<HashMap<String, PathBuf>>,
+    // The containers whose OOM kill was published.
+    published: Mutex<HashSet<String>>,
 }
 
 impl CrioOomNotifier {
@@ -50,6 +56,29 @@ impl CrioOomNotifier {
     /// the one case where a bundle can go before the sandbox does.
     pub async fn forget(&self, container_id: &str) {
         self.bundles.write().await.remove(container_id);
+    }
+
+    /// Tell the container manager, once, that `container_id` was OOM killed.
+    /// The guest says so twice, by its event and with the exit of the
+    /// container's init; whichever comes second returns when the event of the
+    /// first is on its way, so that an exit sent after this follows it.
+    pub async fn publish(&self, container_id: &str, sender: &Mutex<Sender<Message>>) -> Result<()> {
+        let mut published = self.published.lock().await;
+        if published.contains(container_id) {
+            return Ok(());
+        }
+        warn!(sl!(), "send oom event for container {}", container_id);
+        // CRI-O reads a file rather than the event below.
+        self.notify(container_id).await;
+        let event = TaskOOM {
+            container_id: container_id.to_string(),
+            ..Default::default()
+        };
+        let msg = Message::new(Action::Event(Arc::new(event)));
+        let sender = sender.lock().await;
+        sender.send(msg).await.context("send oom event")?;
+        published.insert(container_id.to_string());
+        Ok(())
     }
 
     /// Leave the file CRI-O reads once it sees the container exit.
@@ -125,6 +154,26 @@ mod tests {
         notifier.notify("cid").await;
 
         assert!(bundle.path().join(OOM_FILE_NAME).exists());
+    }
+
+    #[tokio::test]
+    async fn test_oom_is_published_once_for_each_container() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let sender = Mutex::new(tx);
+        let notifier = CrioOomNotifier::default();
+        for cid in ["a", "a", "b", "a"] {
+            notifier.publish(cid, &sender).await.unwrap();
+        }
+        let mut published = vec![];
+        while let Ok(msg) = rx.try_recv() {
+            let Action::Event(event) = msg.action else {
+                panic!("no event");
+            };
+            assert_eq!(event.r#type(), "/tasks/oom");
+            published.push(event.value().unwrap());
+        }
+        assert_eq!(published.len(), 2);
+        assert_ne!(published[0], published[1]);
     }
 
     #[tokio::test]

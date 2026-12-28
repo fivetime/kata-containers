@@ -25,7 +25,7 @@ use common::{
     ContainerManager, Sandbox, SandboxNetworkEnv,
 };
 
-use containerd_shim_protos::events::task::{TaskExit, TaskOOM};
+use containerd_shim_protos::events::task::TaskExit;
 #[cfg(all(
     feature = "cloud-hypervisor",
     any(target_arch = "x86_64", target_arch = "aarch64")
@@ -1367,16 +1367,7 @@ impl VirtSandbox {
                         match res.context("get oom event") {
                             Ok(resp) => {
                                 let cid = &resp.container_id;
-                                warn!(sl!(), "send oom event for container {}", &cid);
-                                // CRI-O reads a file rather than the event below.
-                                oom_notifier.notify(cid).await;
-                                let event = TaskOOM {
-                                    container_id: cid.to_string(),
-                                    ..Default::default()
-                                };
-                                let msg = Message::new(Action::Event(Arc::new(event)));
-                                let lock_sender = sender.lock().await;
-                                if let Err(err) = lock_sender.send(msg).await.context("send event") {
+                                if let Err(err) = oom_notifier.publish(cid, &sender).await {
                                     error!(
                                         sl!(),
                                         "failed to send oom event for {} error {:?}", cid, err
@@ -2702,6 +2693,17 @@ impl Sandbox for VirtSandbox {
 
         if cleanup_before_exit {
             self.teardown().await;
+        }
+
+        // Docker keeps with the exit what it knows by then, and the watcher of
+        // the guest's events ends with the sandbox.
+        if exit_status.oom_killed && eid.is_empty() {
+            if let Err(err) = self.oom_notifier.publish(cid, &self.msg_sender).await {
+                error!(
+                    sl!(),
+                    "failed to send oom event for {} error {:?}", cid, err
+                );
+            }
         }
 
         // Otherwise publish before the teardown: containerd acts on this event,
