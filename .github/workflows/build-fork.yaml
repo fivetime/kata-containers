@@ -99,13 +99,13 @@ jobs:
             kata-fork-build bash -exc '
               git config --global --add safe.directory /src
               make crates/shim/src/config.rs
-              packages="-p agent -p ch-config -p hypervisor -p resource -p runtimes -p virt_container"
+              packages="-p agent -p ch-config -p hypervisor -p resource -p runtimes -p shim -p virt_container"
               cargo fmt $packages -- --check
               cargo clippy $packages --all-targets -- -D warnings
               # With musl, as the shim is built: its constants are not those of glibc.
               cargo test --target x86_64-unknown-linux-musl $packages -p kata-sys-util --lib -- \
                 volume kubelet_sub_path test_update_block_device shim_mgmt trans convert \
-                network qmp read_only cold_plug_vmdk sandbox open_path hybrid_vsock vmm_jail ch::migration container_manager oom::
+                network qmp read_only cold_plug_vmdk sandbox open_path hybrid_vsock vmm_jail ch::migration container_manager oom:: host_is_shutting_down
               # Dragonball is not one of the default features.
               cargo test --target x86_64-unknown-linux-musl -p hypervisor --features dragonball --lib -- dragonball::
               cd ../agent
