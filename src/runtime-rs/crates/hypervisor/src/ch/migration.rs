@@ -713,12 +713,13 @@ impl CloudHypervisorInner {
 
     /// The VMM opens the disks of the VM it receives by their paths, in its
     /// own tree (ADR-064).
-    pub(crate) fn migration_admit_disks(&self, disks: Vec<(String, bool)>) -> Result<()> {
+    pub(crate) fn migration_admit_disks(&mut self, disks: Vec<(String, bool)>) -> Result<()> {
         if self.incoming.is_none() {
             return Err(anyhow!(
                 "migration_invalid: this VM does not receive a migration"
             ));
         }
+        self.awaited_disks = disks.iter().map(|(path, _)| path.clone()).collect();
         let Some(tree) = &self.vmm_tree else {
             return Ok(());
         };
@@ -737,6 +738,23 @@ impl CloudHypervisorInner {
     pub(crate) fn migration_networks(&self) -> Result<Vec<NetworkPin>> {
         Ok(vec![])
     }
+}
+
+/// Nova Kata (ADR-052): a disk the VM received does not have is one to add,
+/// unless the VM should have arrived with it. Adding that one would give the
+/// guest a disk its source did not have, for a request that is to find one:
+/// it is refused, and nothing is plugged.
+pub(super) fn refuse_missing_disk(
+    awaited: &std::collections::HashSet<String>,
+    path: &str,
+) -> Result<()> {
+    if awaited.contains(path) {
+        return Err(anyhow!(
+            "volume_update_conflict: the VM arrived without its disk {}",
+            path
+        ));
+    }
+    Ok(())
 }
 
 /// Nova Kata (ADR-052): the VMM's name and PCI address of the one disk the
@@ -871,6 +889,39 @@ mod tests {
         );
         // A disk the VM has not is one to add.
         assert_eq!(received_disk(&info, "/dev/c", false, &none).unwrap(), None);
+    }
+
+    #[test]
+    fn a_disk_the_vm_should_have_arrived_with_is_not_added() {
+        let awaited = std::collections::HashSet::from(["/dev/a".to_string()]);
+        let error = refuse_missing_disk(&awaited, "/dev/a").unwrap_err();
+        assert!(error.to_string().starts_with("volume_update_conflict: "));
+        // A volume attached after the migration; and one that was bound,
+        // detached and is attached again.
+        refuse_missing_disk(&awaited, "/dev/b").unwrap();
+        refuse_missing_disk(&Default::default(), "/dev/a").unwrap();
+    }
+
+    #[test]
+    fn the_disks_a_source_announced_are_awaited() {
+        let disks = || vec![("/dev/a".to_string(), false), ("/dev/b".to_string(), true)];
+        let mut ch = CloudHypervisorInner::default();
+        assert!(ch.migration_admit_disks(disks()).is_err());
+        assert!(ch.awaited_disks.is_empty());
+
+        ch.set_incoming(Some(MigrateIn {
+            version: 1,
+            source_generation: String::new(),
+            uri: "tcp:127.0.0.1:1".to_string(),
+            blocks: vec![],
+            networks: vec![],
+            paused: false,
+            tls: false,
+        }));
+        ch.migration_admit_disks(disks()).unwrap();
+        assert!(refuse_missing_disk(&ch.awaited_disks, "/dev/a").is_err());
+        assert!(refuse_missing_disk(&ch.awaited_disks, "/dev/b").is_err());
+        refuse_missing_disk(&ch.awaited_disks, "/dev/c").unwrap();
     }
 
     #[test]

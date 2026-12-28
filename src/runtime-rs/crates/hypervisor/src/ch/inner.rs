@@ -71,6 +71,9 @@ pub struct CloudHypervisorInner {
     pub(crate) transfer: Option<super::migration::Transfer>,
     pub(crate) bridge: Option<tokio::task::AbortHandle>,
     pub(crate) migration_tasks: Vec<JoinHandle<()>>,
+    /// The disks, by path, the VM should arrive with and none was bound of.
+    /// The root and passed-through volumes are never bound and stay here.
+    pub(crate) awaited_disks: std::collections::HashSet<String>,
 
     /// Nova Kata (ADR-064): the host user of the VMM, held as long as the
     /// shim may have one running, and the tree of the running VMM.
@@ -116,6 +119,7 @@ impl CloudHypervisorInner {
             tasks: None,
             guest_memory_block_size_mb: 0,
             incoming: None,
+            awaited_disks: Default::default(),
             transfer: None,
             bridge: None,
             migration_tasks: vec![],
