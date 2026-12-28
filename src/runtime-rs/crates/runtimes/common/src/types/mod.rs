@@ -316,6 +316,8 @@ pub struct ProcessStateInfo {
 pub struct ProcessExitStatus {
     pub exit_code: i32,
     pub exit_time: Option<std::time::SystemTime>,
+    /// A container's init: a process of the container was OOM killed.
+    pub oom_killed: bool,
 }
 
 impl ProcessExitStatus {

@@ -261,6 +261,18 @@ pub struct AgentService {
     oma: Option<mem_agent::agent::MemAgent>,
 }
 
+/// Whether the runtime is told of the container's OOM kills. A pod's own
+/// container, whose id is the sandbox's, only holds the pod; a container by
+/// itself (Docker's) has the sandbox's id too.
+fn reports_oom(sandbox_id: &str, ctr: &LinuxContainer) -> bool {
+    sandbox_id != ctr.id
+        || !ctr
+            .config
+            .spec
+            .as_ref()
+            .is_some_and(|spec| k8s::container_type(spec).is_pod_sandbox())
+}
+
 impl AgentService {
     #[instrument]
     async fn do_create_container(
@@ -451,7 +463,7 @@ impl AgentService {
             .get_container(&cid)
             .ok_or_else(|| anyhow!("Invalid container id"))?;
 
-        if sid != cid {
+        if reports_oom(&sid, ctr) {
             // start oom event loop
             if let Ok(cg_path) = ctr.cgroup_manager.as_ref().get_cgroup_path("memory") {
                 let rx = notifier::notify_oom(cid.as_str(), cg_path.to_string()).await?;
@@ -725,9 +737,20 @@ impl AgentService {
         }
 
         let mut sandbox = self.sandbox.lock().await;
+        let sid = sandbox.id.clone();
         let ctr = sandbox
             .get_container(&cid)
             .ok_or_else(|| anyhow!("Invalid container id"))?;
+
+        // The runtime ends a sandbox of one container on this answer, and may
+        // never read the event of the OOM monitor.
+        resp.oom_killed = eid.is_empty()
+            && reports_oom(&sid, ctr)
+            && ctr
+                .cgroup_manager
+                .as_ref()
+                .get_cgroup_path("memory")
+                .is_ok_and(|path| notifier::oom_killed(&path));
 
         let p = match ctr.processes.values_mut().find(|p| p.pid == pid) {
             Some(p) => p,
@@ -3178,6 +3201,29 @@ mod tests {
             rootless_cgroup: false,
             container_name: "".to_string(),
         }
+    }
+
+    #[test]
+    fn oom_is_reported_of_every_container_but_a_pods_own() {
+        let (mut ctr, _dir) = create_linuxcontainer();
+        assert_eq!(ctr.id, "some_id");
+        let mut with = |annotation: Option<(&str, &str)>| {
+            let mut spec = Spec::default();
+            let annotations: std::collections::HashMap<_, _> = annotation
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            spec.set_annotations(Some(annotations));
+            ctr.config.spec = Some(spec);
+            (reports_oom("some_id", &ctr), reports_oom("a_pod", &ctr))
+        };
+        // Docker's: the container is the sandbox.
+        assert_eq!(with(None), (true, true));
+        let cri = kata_types::annotations::cri_containerd::CONTAINER_TYPE_LABEL_KEY;
+        assert_eq!(with(Some((cri, "sandbox"))), (false, true));
+        assert_eq!(with(Some((cri, "container"))), (true, true));
+        let crio = kata_types::annotations::crio::CONTAINER_TYPE_LABEL_KEY;
+        assert_eq!(with(Some((crio, "sandbox"))), (false, true));
     }
 
     fn create_linuxcontainer() -> (LinuxContainer, TempDir) {
