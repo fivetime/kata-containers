@@ -11,6 +11,8 @@ use std::{
         io::{BorrowedFd, RawFd},
     },
     path::Path,
+    thread,
+    time::Duration,
 };
 
 use anyhow::{Context, Result};
@@ -22,6 +24,11 @@ use crate::{
     shim::{socket_path, ShimExecutor, ENV_KATA_RUNTIME_BIND_FD},
     Error,
 };
+
+const INIT_COMM: &str = "/proc/1/comm";
+// What the kernel keeps of "systemd-shutdown", which is one character too long.
+const SYSTEMD_SHUTDOWN_COMM: &str = "systemd-shutdow";
+const HOST_SHUTDOWN_POLL: Duration = Duration::from_secs(2);
 
 impl ShimExecutor {
     pub async fn run(&mut self) -> Result<()> {
@@ -47,6 +54,7 @@ impl ShimExecutor {
 
     async fn do_run(&mut self) -> Result<()> {
         info!(sl!(), "start to run");
+        exit_on_host_shutdown().context("watch for the host shutdown")?;
         self.args.validate(false).context("validate")?;
 
         let address = self.socket_address(&self.args.id)?;
@@ -73,6 +81,34 @@ impl ShimExecutor {
 
         Ok(())
     }
+}
+
+// The shim ignores SIGTERM and leaves on the Shutdown of its container manager.
+// When the host goes down with a sandbox left, the manager is stopped first and
+// that request never comes, so systemd-shutdown waits its full timeout, 90s by
+// default, for the shim. By then PID 1 is systemd-shutdown itself: every service
+// is stopped, and nobody is left to ask for an exit status.
+//
+// SIGTERM alone does not tell this from the stop of a unit, where the shim still
+// has a sandbox to clean up. Nor is it handled here: the VMM and virtiofsd inherit
+// that it is ignored, and must not lose this. A thread of its own keeps this
+// working when the runtime is stuck on what is already gone.
+fn exit_on_host_shutdown() -> Result<()> {
+    thread::Builder::new()
+        .name("host-shutdown".to_owned())
+        .spawn(|| {
+            while !host_is_shutting_down(Path::new(INIT_COMM)) {
+                thread::sleep(HOST_SHUTDOWN_POLL);
+            }
+            // SAFETY: _exit has no preconditions. Exit handlers are left out as
+            // they could wait for threads that are stuck.
+            unsafe { libc::_exit(0) }
+        })?;
+    Ok(())
+}
+
+fn host_is_shutting_down(init_comm: &Path) -> bool {
+    fs::read_to_string(init_comm).is_ok_and(|comm| comm.trim_end() == SYSTEMD_SHUTDOWN_COMM)
 }
 
 fn file_id(path: &Path) -> Option<(u64, u64)> {
@@ -116,6 +152,22 @@ mod tests {
     use serial_test::serial;
 
     use super::*;
+
+    #[test]
+    fn test_host_is_shutting_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let comm = dir.path().join("comm");
+        assert!(!host_is_shutting_down(&comm));
+
+        for (name, expected) in [
+            ("systemd\n", false),
+            ("init\n", false),
+            ("systemd-shutdow\n", true),
+        ] {
+            fs::write(&comm, name).unwrap();
+            assert_eq!(host_is_shutting_down(&comm), expected, "{name:?}");
+        }
+    }
 
     #[test]
     fn test_remove_own_socket() {
