@@ -2,7 +2,7 @@
 # 2.41, older than that of the guest image (Ubuntu resolute): an agent built
 # against a newer one would not start there.
 ARG RUST_VERSION
-FROM docker.io/library/rust:${RUST_VERSION}-trixie
+FROM public.ecr.aws/docker/library/rust:${RUST_VERSION}-trixie
 RUN apt-get -qq update && apt-get -qq install -y --no-install-recommends \
     protobuf-compiler libseccomp-dev cmake clang e2fsprogs musl-tools \
     erofs-utils fdisk zstd >/dev/null

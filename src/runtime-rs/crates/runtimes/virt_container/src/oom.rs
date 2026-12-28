@@ -19,15 +19,35 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
+use common::error::is_normal_oom_shutdown_error;
 use common::message::{Action, Message};
-use containerd_shim_protos::events::task::TaskOOM;
+use containerd_shim_protos::{events::task::TaskOOM, ttrpc};
 use kata_types::annotations::crio;
 use oci_spec::runtime as oci;
 use tokio::sync::{mpsc::Sender, Mutex, RwLock};
 
 const OOM_FILE_NAME: &str = "oom";
+
+/// How long to leave the agent alone after it failed to give an OOM event.
+pub const OOM_EVENT_RETRY_DELAY: Duration = Duration::from_secs(1);
+
+/// Whether `err`, of a request to the agent, tells that the connection to it is
+/// gone. The connection of a sandbox is made once, so every later request fails
+/// at once and in the same way.
+pub fn agent_connection_lost(err: &anyhow::Error) -> bool {
+    matches!(
+        err.downcast_ref::<ttrpc::error::Error>(),
+        Some(
+            ttrpc::error::Error::LocalClosed
+                | ttrpc::error::Error::RemoteClosed
+                | ttrpc::error::Error::Eof
+                | ttrpc::error::Error::Socket(_)
+        )
+    ) || is_normal_oom_shutdown_error(err)
+}
 
 /// The bundles of a sandbox's CRI-O containers.
 #[derive(Default)]
@@ -111,6 +131,20 @@ fn is_crio_managed(spec: &oci::Spec) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_agent_connection_lost_is_seen_through_the_context() {
+        use ttrpc::error::Error;
+        let lost = |err: Error| agent_connection_lost(&anyhow::Error::from(err).context("get"));
+        assert!(lost(Error::LocalClosed));
+        assert!(lost(Error::RemoteClosed));
+        assert!(lost(Error::Eof));
+        assert!(lost(Error::Socket("early eof".to_string())));
+        assert!(lost(Error::Others("Broken pipe".to_string())));
+        assert!(!lost(Error::Others("Receive packet timeout".to_string())));
+        let internal = ttrpc::get_status(ttrpc::Code::INTERNAL, "");
+        assert!(!lost(Error::RpcStatus(internal)));
+    }
 
     fn spec_with_annotations(annotations: &[(&str, &str)]) -> oci::Spec {
         let mut spec = oci::Spec::default();
