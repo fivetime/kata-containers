@@ -139,7 +139,7 @@ impl Hypervisor for CloudHypervisor {
     }
 
     async fn migration_admit_disks(&self, disks: Vec<(String, bool)>) -> Result<()> {
-        let inner = self.inner.read().await;
+        let mut inner = self.inner.write().await;
         inner.migration_admit_disks(disks)
     }
 

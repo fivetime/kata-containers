@@ -283,7 +283,7 @@ impl CloudHypervisorInner {
     /// device's path. It then is the device: the VMM's name of it removes
     /// or grows it, and its PCI address is what the guest's agent knows it
     /// by. More than one disk at the path, or one of another mode, is
-    /// refused.
+    /// refused, and so is a disk the VM should have arrived with and did not.
     async fn bind_received_disk(&mut self, device: &Arc<Mutex<BlockDeviceModern>>) -> Result<bool> {
         let (device_id, path, readonly) = {
             let device = device.lock().await;
@@ -302,7 +302,10 @@ impl CloudHypervisorInner {
         let (id, bdf) =
             match super::migration::received_disk(&info, &path, readonly, &self.device_ids)? {
                 Some(found) => found,
-                None => return Ok(false),
+                None => {
+                    super::migration::refuse_missing_disk(&self.awaited_disks, &path)?;
+                    return Ok(false);
+                }
             };
         let pci_path = Self::clh_pci_info_to_path(bdf.as_str())?;
         info!(
@@ -310,6 +313,7 @@ impl CloudHypervisorInner {
             "{} is the disk {} the VM arrived with, at {}", path, id, bdf
         );
         self.device_ids.insert(device_id, id);
+        self.awaited_disks.remove(&path);
         device.lock().await.config.pci_path = Some(pci_path);
         Ok(true)
     }
