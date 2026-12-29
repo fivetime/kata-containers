@@ -11,7 +11,7 @@ use runtime_spec as spec;
 use serde::{Deserialize, Serialize};
 use spec::{ContainerState, State as OCIState};
 use std::clone::Clone;
-use std::ffi::CString;
+use std::ffi::{CString, OsString};
 use std::fmt::Display;
 use std::fs;
 use std::os::unix::io::{AsFd, BorrowedFd, IntoRawFd, OwnedFd, RawFd};
@@ -41,14 +41,14 @@ use crate::{console, mount, validator};
 use protocols::agent::StatsContainerResponse;
 
 use nix::errno::Errno;
-use nix::fcntl::{self, OFlag};
+use nix::fcntl::{self, AtFlags, OFlag};
 use nix::fcntl::{FcntlArg, FdFlag};
 use nix::mount::MntFlags;
 use nix::pty;
 use nix::sched::{self, CloneFlags};
 use nix::sys::signal::{self, Signal};
 use nix::sys::stat::{self, Mode};
-use nix::unistd::{self, fork, ForkResult, Gid, Pid, Uid, User};
+use nix::unistd::{self, fork, AccessFlags, ForkResult, Gid, Pid, Uid, User};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::io::AsRawFd;
 
@@ -796,11 +796,8 @@ fn do_init_child(cwfd: RawFd) -> Result<()> {
         }
     }
 
-    let exec_file = Path::new(&args[0]);
     log_child!(cfd_log, "process command: {:?}", &args);
-    if !exec_file.exists() {
-        find_file(exec_file).ok_or_else(|| anyhow!("the file {} was not found", args[0]))?;
-    }
+    check_executable(&args[0], env::var_os("PATH"))?;
 
     // notify parent that the child's ready to start
     write_sync(cwfd, SYNC_SUCCESS, "")?;
@@ -1455,22 +1452,47 @@ impl BaseContainer for LinuxContainer {
 
 use std::env;
 
-fn find_file<P>(exe_name: P) -> Option<PathBuf>
-where
-    P: AsRef<Path>,
-{
-    env::var_os("PATH").and_then(|paths| {
-        env::split_paths(&paths)
-            .filter_map(|dir| {
-                let full_path = dir.join(&exe_name);
-                if full_path.is_file() {
-                    Some(full_path)
-                } else {
-                    None
-                }
-            })
-            .next()
-    })
+// Fails if execvp() would find no file for the command, or one that this
+// process may not execute. Once the parent has been told that the process is
+// ready, all that is left of such a failure is an exit code.
+fn check_executable(name: &str, path: Option<OsString>) -> Result<()> {
+    let not_found = || anyhow!("the file {} was not found: no such file or directory", name);
+
+    if name.contains('/') {
+        return match may_execute(Path::new(name)) {
+            Ok(()) => Ok(()),
+            Err(Errno::EACCES) => Err(anyhow!("exec: {:?}: permission denied", name)),
+            Err(_) => Err(not_found()),
+        };
+    }
+
+    // Only a name without a slash is looked up, and never in the working
+    // directory unless PATH says so. Without PATH, execvp() has a default.
+    let path = path.unwrap_or_else(|| OsString::from("/bin:/usr/bin"));
+    let mut files = env::split_paths(&path).map(|dir| dir.join(name));
+    if !name.is_empty() && files.any(|file| may_execute(&file).is_ok()) {
+        return Ok(());
+    }
+
+    Err(not_found())
+}
+
+fn may_execute(file: &Path) -> std::result::Result<(), Errno> {
+    if stat::stat(file)?.st_mode & libc::S_IFMT != libc::S_IFREG {
+        return Err(Errno::EACCES);
+    }
+
+    // The container's seccomp filter is already in place and may reject this
+    // call with an error of its own, which says nothing about the file.
+    match unistd::faccessat(
+        fcntl::AT_FDCWD,
+        file,
+        AccessFlags::X_OK,
+        AtFlags::AT_EACCESS,
+    ) {
+        Err(Errno::EACCES) => Err(Errno::EACCES),
+        _ => Ok(()),
+    }
 }
 
 fn do_exec(args: &[String]) -> ! {
@@ -2050,6 +2072,60 @@ mod tests {
 
     fn sl() -> slog::Logger {
         slog_scope::logger()
+    }
+
+    #[test]
+    fn check_executable_as_execvp_does() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).display().to_string();
+        for (name, mode) in [
+            ("first/data", 0o644),
+            ("first/tool", 0o644),
+            ("second/tool", 0o755),
+        ] {
+            let file = dir.path().join(name);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, "").unwrap();
+            fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
+        }
+        fs::create_dir(dir.path().join("first/folder")).unwrap();
+        std::os::unix::fs::symlink("tool", dir.path().join("second/link")).unwrap();
+
+        let search = env::join_paths([path("first"), path("second")]).ok();
+        let check = |name: &str| {
+            let result = check_executable(name, search.clone());
+            result.map_err(|e| e.to_string())
+        };
+        let denied = |name: &str| Err(format!("exec: {name:?}: permission denied"));
+        let not_found = |name: &str| {
+            let error = "no such file or directory";
+            Err(format!("the file {name} was not found: {error}"))
+        };
+
+        // A path is taken as it is.
+        for name in ["second/tool", "second/link"] {
+            assert_eq!(check(&path(name)), Ok(()));
+        }
+        for name in ["first/data", "first"] {
+            assert_eq!(check(&path(name)), denied(&path(name)));
+        }
+        for name in ["first/none", "first/data/none"] {
+            assert_eq!(check(&path(name)), not_found(&path(name)));
+        }
+
+        // A name is looked up, past files that cannot be executed.
+        assert_eq!(check("tool"), Ok(()));
+        for name in ["data", "folder", "none", ""] {
+            assert_eq!(check(name), not_found(name));
+        }
+
+        // The working directory, here that of the crate, is not looked at.
+        assert!(Path::new("src").is_dir());
+        assert_eq!(check("src"), not_found("src"));
+
+        assert!(check_executable("sh", None).is_ok());
     }
 
     #[test]
