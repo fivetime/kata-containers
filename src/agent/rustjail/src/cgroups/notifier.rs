@@ -3,7 +3,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::{AsFd, AsRawFd, FromRawFd};
 use std::path::Path;
 
@@ -16,6 +18,8 @@ use tokio::sync::mpsc::{channel, Receiver};
 
 use crate::cgroups_rs as cgroups;
 use crate::pipestream::PipeStream;
+
+const CGROUP2_ROOT: &str = "/sys/fs/cgroup";
 
 // Convenience function to obtain the scope logger.
 fn sl() -> slog::Logger {
@@ -53,12 +57,77 @@ fn get_value_from_cgroup(path: &Path, key: &str) -> Result<i64> {
 
 /// Whether a process of the memory cgroup at `cg_dir` was OOM killed.
 pub fn oom_killed(cg_dir: &str) -> bool {
-    let file = if cgroups::hierarchies::is_cgroup2_unified_mode() {
-        "memory.events"
-    } else {
-        "memory.oom_control"
+    if !cgroups::hierarchies::is_cgroup2_unified_mode() {
+        return oom_kills(&Path::new(cg_dir).join("memory.oom_control"));
+    }
+
+    let events = Path::new(cg_dir).join("memory.events");
+    if oom_kills(&events) {
+        return true;
+    }
+    if events.exists() {
+        return false;
+    }
+
+    // systemd removes the cgroup of a scope as soon as its last process is
+    // gone, mostly before that process is waited for, and the count with it.
+    // The kernel's log still has the kill: it is written before the signal.
+    let Some(cgroup) = cg_dir.strip_prefix(CGROUP2_ROOT) else {
+        return false;
     };
-    oom_kills(&Path::new(cg_dir).join(file))
+    match kernel_log() {
+        Ok(log) => log_has_oom_kill(&log, cgroup),
+        Err(err) => {
+            warn!(sl(), "failed to read the kernel's log: {:?}", err);
+            false
+        }
+    }
+}
+
+/// The records of the kernel's log, as /dev/kmsg gives them.
+fn kernel_log() -> io::Result<Vec<String>> {
+    let mut kmsg = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open("/dev/kmsg")?;
+    let mut records = Vec::new();
+    // A read gives one record, and fails if it does not fit.
+    let mut buf = [0u8; 8192];
+    loop {
+        match kmsg.read(&mut buf) {
+            Ok(0) => return Ok(records),
+            Ok(len) => records.push(String::from_utf8_lossy(&buf[..len]).into_owned()),
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(records),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            // The next record was overwritten; the read after this one goes on
+            // with the oldest there is.
+            Err(err) if err.raw_os_error() == Some(libc::EPIPE) => {}
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Whether the kernel's log tells of an OOM kill in `cgroup` or below it.
+fn log_has_oom_kill(records: &[String], cgroup: &str) -> bool {
+    // As /dev/kmsg escapes it.
+    let task = format!(",task_memcg={}", cgroup.replace('\\', "\\x5c"));
+    records.iter().any(|record| {
+        // "<priority>,<sequence>,<time>,<flags>;<message>". What userspace
+        // writes to /dev/kmsg never has the kernel's facility, 0.
+        let Some((prefix, message)) = record.split_once(';') else {
+            return false;
+        };
+        let of_kernel = prefix
+            .split(',')
+            .next()
+            .and_then(|priority| priority.parse::<u32>().ok())
+            .is_some_and(|priority| priority < 8);
+        of_kernel
+            && message.starts_with("oom-kill:")
+            && message
+                .split_once(&task)
+                .is_some_and(|(_, rest)| rest.starts_with([',', '/']))
+    })
 }
 
 fn oom_kills(path: &Path) -> bool {
@@ -239,5 +308,34 @@ mod tests {
         assert!(!oom_kills(&path));
         fs::write(&path, "low 0\nhigh 0\nmax 9\noom 1\noom_kill 2\n").unwrap();
         assert!(oom_kills(&path));
+    }
+
+    #[test]
+    fn oom_kills_of_a_removed_cgroup_are_those_of_the_kernels_log() {
+        let record = |priority: u32, task: &str| {
+            format!(
+                "{priority},512,8702131,-;oom-kill:constraint=CONSTRAINT_MEMCG,nodemask=(null),\
+                 cpuset=docker-a.scope,mems_allowed=0,oom_memcg=/system.slice/docker-a.scope,\
+                 task_memcg={task},task=tail,pid=200,uid=0\n"
+            )
+        };
+        let killed = |record: String, cgroup| log_has_oom_kill(&[record], cgroup);
+        let a = "/system.slice/docker-a.scope";
+
+        assert!(killed(record(6, a), a));
+        // Of a cgroup the container made in its own.
+        assert!(killed(record(6, "/system.slice/docker-a.scope/b"), a));
+        // Of another container.
+        assert!(!killed(record(6, "/system.slice/docker-b.scope"), a));
+        assert!(!killed(record(6, "/system.slice/docker-a.scope2"), a));
+        // Not the kernel's words.
+        assert!(!killed(record(14, a), a));
+        assert!(!killed(format!("6,1,2,-;tail: {}", record(6, a)), a));
+        // systemd escapes some characters in the names of its units.
+        assert!(killed(
+            record(6, r"/system.slice/docker-a\x5cx2db.scope"),
+            r"/system.slice/docker-a\x2db.scope"
+        ));
+        assert!(!log_has_oom_kill(&[], a));
     }
 }
