@@ -1456,7 +1456,7 @@ use std::env;
 // process may not execute. Once the parent has been told that the process is
 // ready, all that is left of such a failure is an exit code.
 fn check_executable(name: &str, path: Option<OsString>) -> Result<()> {
-    let not_found = || anyhow!("the file {} was not found", name);
+    let not_found = || anyhow!("the file {} was not found: no such file or directory", name);
 
     if name.contains('/') {
         return match may_execute(Path::new(name)) {
@@ -2099,7 +2099,10 @@ mod tests {
             result.map_err(|e| e.to_string())
         };
         let denied = |name: &str| Err(format!("exec: {name:?}: permission denied"));
-        let not_found = |name: &str| Err(format!("the file {name} was not found"));
+        let not_found = |name: &str| {
+            let error = "no such file or directory";
+            Err(format!("the file {name} was not found: {error}"))
+        };
 
         // A path is taken as it is.
         for name in ["second/tool", "second/link"] {
