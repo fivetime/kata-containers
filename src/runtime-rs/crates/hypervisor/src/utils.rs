@@ -937,6 +937,84 @@ mod tests {
     use super::vmm_user_runtime_dir;
     use super::VMM_USER_UID_UNKNOWN;
 
+    // What runs between the fork and the exec of a VMM may take no lock: the
+    // shim has other threads, and one of them may hold it at the fork. The
+    // child then waits for it for ever, and the shim for the child. The lock
+    // here is that of the backtraces, which an error of anyhow takes in a
+    // shim: it runs with RUST_BACKTRACE=1.
+    #[test]
+    fn a_network_namespace_is_entered_without_a_lock() {
+        use std::backtrace::Backtrace;
+        use std::os::unix::process::CommandExt;
+        use std::process::Command;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        const WORKER: &str = "KATA_TEST_NETNS_WORKER";
+        const NAME: &str = "utils::tests::a_network_namespace_is_entered_without_a_lock";
+
+        if std::env::var_os(WORKER).is_none() {
+            // In a process of its own: with the backtraces on, without the
+            // threads of the other tests, and to be ended if it is stuck.
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .env(WORKER, "1")
+                .env("RUST_BACKTRACE", "1")
+                .status()
+                .unwrap();
+            assert!(
+                status.success(),
+                "a VMM's start waits for a lock between fork and exec: {}",
+                status
+            );
+            return;
+        }
+
+        // A process group of its own: a child that is stuck ends with it.
+        unsafe { libc::setpgid(0, 0) };
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let holders: Vec<_> = (0..4)
+            .map(|_| {
+                let stop = stop.clone();
+                thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        let _ = Backtrace::force_capture().to_string();
+                    }
+                })
+            })
+            .collect();
+
+        let started = Arc::new(AtomicUsize::new(0));
+        let watched = started.clone();
+        thread::spawn(move || loop {
+            let before = watched.load(Ordering::Relaxed);
+            thread::sleep(Duration::from_secs(10));
+            if watched.load(Ordering::Relaxed) == before {
+                eprintln!("start {before} is stuck between fork and exec");
+                unsafe { libc::kill(0, libc::SIGKILL) };
+            }
+        });
+
+        for _ in 0..200 {
+            let mut command = Command::new("true");
+            unsafe {
+                command.pre_exec(|| {
+                    let _ = super::enter_netns("/proc/self/ns/net");
+                    Ok(())
+                });
+            }
+            assert!(command.status().unwrap().success());
+            started.fetch_add(1, Ordering::Relaxed);
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        for holder in holders {
+            holder.join().unwrap();
+        }
+    }
+
     #[test]
     fn a_recorded_vmm_user_is_matched_back_carefully() {
         let sid = "0123456789abcdef";
