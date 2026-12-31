@@ -19,7 +19,7 @@ use crate::{
 use crate::utils::{
     block_size_on_host, bytes_to_megs, check_unix_socket_path_len,
     create_dir_all_with_inherit_owner, enter_netns, get_jailer_root, link_rootless_vmm_socket,
-    megs_to_bytes, set_process_credentials, uses_native_ccw_bus, vm_cleanup,
+    megs_to_bytes, open_netns, set_process_credentials, uses_native_ccw_bus, vm_cleanup,
 };
 
 use anyhow::{anyhow, Context, Result};
@@ -1082,9 +1082,12 @@ impl QemuInner {
         selinux::apply_exec_label(&mut command, self.config.effective_selinux_label(), "QEMU")?;
 
         // Move the QEMU child into its network namespace and set credentials.
+        let netns = open_netns(&netns)?;
         unsafe {
             let _pre_exec = command.pre_exec(move || {
-                enter_netns(&netns).map_err(|err| io::Error::other(format!("{err:#}")))?;
+                if let Some(netns) = &netns {
+                    enter_netns(netns)?;
+                }
                 if let Some(user) = &user {
                     if let Some(limit) = memlock_limit {
                         set_memlock_rlimit(limit)
