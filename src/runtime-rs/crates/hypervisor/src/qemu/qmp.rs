@@ -2895,6 +2895,77 @@ mod tests {
         assert!(!qmp.device_exists("drive-1").unwrap());
     }
 
+    /// A QEMU whose volume is slow: it answers `slow` only after `delay`.
+    fn slow_volume_qemu(listener: UnixListener, slow: &'static str, delay: Duration) {
+        let (stream, _) = listener.accept().unwrap();
+        let mut replies = stream.try_clone().unwrap();
+        let greeting = json!({"QMP": {
+            "version": {"qemu": {"micro": 0, "minor": 2, "major": 9}, "package": ""},
+            "capabilities": []
+        }});
+        writeln!(replies, "{greeting}").unwrap();
+        // The command that passes a descriptor ends without a newline.
+        for command in serde_json::Deserializer::from_reader(stream).into_iter::<Value>() {
+            let Ok(command) = command else {
+                break;
+            };
+            let name = command["execute"].as_str().unwrap();
+            if name == slow {
+                thread::sleep(delay);
+            }
+            let reply = match name {
+                "add-fd" => json!({"return": {"fdset-id": 1, "fd": 10}}),
+                "qom-list" | "query-named-block-nodes" | "query-fdsets" => json!({"return": []}),
+                _ => json!({"return": {}}),
+            };
+            if writeln!(replies, "{reply}").is_err() {
+                break;
+            }
+        }
+    }
+
+    /// Plugs a disk into a QEMU that takes longer for `slow` than the shim
+    /// waits for the answer to any other command.
+    fn plug_a_slow_volume(slow: &'static str) -> Result<(Option<PciPath>, Option<String>)> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("qmp.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let delay = Duration::from_millis(DEFAULT_QMP_READ_TIMEOUT + 1000);
+        thread::spawn(move || slow_volume_qemu(listener, slow, delay));
+        let disk = dir.path().join("disk");
+        std::fs::write(&disk, [0u8; 512]).unwrap();
+
+        let mut qmp = Qmp::new(path.to_str().unwrap()).unwrap();
+        qmp.hotplug_block_device(
+            VIRTIO_SCSI,
+            1,
+            disk.to_str().unwrap(),
+            "threads",
+            None,
+            false,
+            false,
+            false,
+            0,
+            0,
+            &BlockSourceFormat::Raw,
+            None,
+            None,
+            None,
+        )
+    }
+
+    #[test]
+    fn a_volume_that_is_slow_to_open_is_plugged() {
+        let (_, address) = plug_a_slow_volume("blockdev-add").unwrap();
+        assert_eq!(address.as_deref(), Some("0:1"));
+    }
+
+    #[test]
+    fn a_volume_whose_device_is_slow_to_start_is_plugged() {
+        let (_, address) = plug_a_slow_volume("device_add").unwrap();
+        assert_eq!(address.as_deref(), Some("0:1"));
+    }
+
     #[test]
     fn reconstructs_kata_block_fdsets_from_qmp() {
         let fdsets = vec![
