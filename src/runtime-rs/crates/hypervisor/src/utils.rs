@@ -9,7 +9,7 @@ use std::{
     fs::{metadata as fs_metadata, set_permissions, File, OpenOptions, Permissions},
     io::{self, Seek, SeekFrom},
     os::{
-        fd::{BorrowedFd, RawFd},
+        fd::{AsRawFd, BorrowedFd, RawFd},
         unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
     },
     path::{Path, PathBuf},
@@ -27,7 +27,6 @@ use kata_types::{
 use lazy_static::lazy_static;
 use nix::{
     fcntl,
-    sched::{setns, CloneFlags},
     sys::stat,
     unistd::{chown, setgid, setgroups, setuid, Gid, Uid},
 };
@@ -217,11 +216,27 @@ pub fn clear_cloexec(rawfd: RawFd) -> Result<()> {
     Ok(())
 }
 
-pub fn enter_netns(netns_path: &str) -> Result<()> {
-    if !netns_path.is_empty() {
-        let netns =
-            File::open(netns_path).context(anyhow!("open netns path {:?} failed.", netns_path))?;
-        setns(&netns, CloneFlags::CLONE_NEWNET).context("set netns failed")?;
+/// Opens a network namespace for `enter_netns()`. The child of a fork calls
+/// that one; the path is opened, and what fails of it is said, before the
+/// fork.
+pub fn open_netns(netns_path: &str) -> Result<Option<File>> {
+    if netns_path.is_empty() {
+        return Ok(None);
+    }
+
+    File::open(netns_path)
+        .map(Some)
+        .with_context(|| format!("open netns path {netns_path:?} failed."))
+}
+
+/// Moves the calling process into a network namespace. It is called between
+/// the fork and the exec of a VMM, where nothing but system calls is safe:
+/// the shim has other threads, and one of them may hold, at the fork, a lock
+/// that the child then waits for for ever. An error of anyhow takes such a
+/// lock, for its backtrace.
+pub fn enter_netns(netns: &File) -> io::Result<()> {
+    if unsafe { libc::setns(netns.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
+        return Err(io::Error::last_os_error());
     }
 
     Ok(())
@@ -997,11 +1012,13 @@ mod tests {
             }
         });
 
+        let netns = super::open_netns("/proc/self/ns/net").unwrap().unwrap();
         for _ in 0..200 {
             let mut command = Command::new("true");
+            let netns = netns.try_clone().unwrap();
             unsafe {
-                command.pre_exec(|| {
-                    let _ = super::enter_netns("/proc/self/ns/net");
+                command.pre_exec(move || {
+                    let _ = super::enter_netns(&netns);
                     Ok(())
                 });
             }
