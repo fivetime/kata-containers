@@ -51,6 +51,11 @@ const DEFAULT_QMP_RETRY_SLEEP_MS: u64 = 50;
 
 const DEVICE_DELETED_TIMEOUT: Duration = Duration::from_secs(10);
 
+// QEMU opens a volume before it answers the command that adds it, and reads
+// it for that. A network volume can be slow for seconds, and the container
+// is better started late than not at all.
+const BLOCK_PLUG_TIMEOUT: Duration = Duration::from_secs(60);
+
 type QmpStream = qapi::Qmp<qapi::Stream<QmpReader, UnixStream>>;
 
 // qapi throws away what it has read of a line when the read times out, and
@@ -1704,6 +1709,30 @@ impl Qmp {
         Err(anyhow!("bridge {bridge_id} not found"))
     }
 
+    /// Executes a command of a block device's hotplug, for which QEMU reads
+    /// the volume: it is given `BLOCK_PLUG_TIMEOUT` to answer.
+    fn execute_block_plug<C: qapi::Command>(&mut self, command: &C) -> qapi::ExecuteResult<C> {
+        self.qmp
+            .inner_mut()
+            .get_mut_write()
+            .set_read_timeout(Some(BLOCK_PLUG_TIMEOUT))?;
+
+        let reply = self.qmp.execute(command);
+
+        // As in wait_for_device_deleted(): a failure here only affects the
+        // next QMP read.
+        if let Err(e) = self
+            .qmp
+            .inner_mut()
+            .get_mut_write()
+            .set_read_timeout(Some(Duration::from_millis(DEFAULT_QMP_READ_TIMEOUT)))
+        {
+            warn!(sl!(), "Failed to reset read timeout: {:?}", e);
+        }
+
+        reply
+    }
+
     /// Execute device_add for a block device. On failure, automatically
     /// rolls back the blockdev node added earlier to avoid orphaned resources.
     fn device_add_with_rollback(
@@ -1713,7 +1742,7 @@ impl Qmp {
         driver: &str,
         arguments: Dictionary,
     ) -> Result<()> {
-        if let Err(e) = self.qmp.execute(&qmp::device_add {
+        if let Err(e) = self.execute_block_plug(&qmp::device_add {
             bus,
             id: Some(node_name.to_owned()),
             driver: driver.to_owned(),
@@ -1968,7 +1997,7 @@ impl Qmp {
             self.block_fdsets.insert(node_name.clone(), fdset_ids);
         }
 
-        if let Err(err) = self.qmp.execute(&qapi_qmp::blockdev_add(blockdev_options)) {
+        if let Err(err) = self.execute_block_plug(&qapi_qmp::blockdev_add(blockdev_options)) {
             self.remove_block_fdsets(&node_name);
             return Err(anyhow!("blockdev-add backend {:?}", err));
         }
