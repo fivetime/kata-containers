@@ -35,6 +35,10 @@ use tokio::sync::Mutex;
 use virtio_bindings::bindings::virtio_blk::VIRTIO_BLK_ID_BYTES;
 
 const MB_TO_B: u32 = 1024 * 1024;
+// The guest reads a disk before it answers that it has it. A network volume
+// can be slow for seconds, and after a timeout the shim cannot tell whether
+// the guest has the disk: it is given the time QEMU has for the same.
+const BLOCK_PLUG_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_VIRTIO_FS_NUM_QUEUES: i32 = 1;
 const DEFAULT_VIRTIO_FS_QUEUE_SIZE: i32 = 1024;
 
@@ -479,7 +483,7 @@ impl DragonballInner {
         );
         let result = self
             .vmm_instance
-            .insert_block_device(blk_cfg, Duration::from_millis(DEFAULT_HOTPLUG_TIMEOUT))
+            .insert_block_device(blk_cfg, BLOCK_PLUG_TIMEOUT)
             .context("insert block device");
         match &result {
             Ok(guest_id) => info!(
