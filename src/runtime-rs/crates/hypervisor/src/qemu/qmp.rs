@@ -51,6 +51,11 @@ const DEFAULT_QMP_RETRY_SLEEP_MS: u64 = 50;
 
 const DEVICE_DELETED_TIMEOUT: Duration = Duration::from_secs(10);
 
+// QEMU opens a volume before it answers the command that adds it, and reads
+// it for that. A network volume can be slow for seconds, and the container
+// is better started late than not at all.
+const BLOCK_PLUG_TIMEOUT: Duration = Duration::from_secs(60);
+
 type QmpStream = qapi::Qmp<qapi::Stream<QmpReader, UnixStream>>;
 
 // qapi throws away what it has read of a line when the read times out, and
@@ -1712,6 +1717,30 @@ impl Qmp {
         Err(anyhow!("bridge {bridge_id} not found"))
     }
 
+    /// Executes a command of a block device's hotplug, for which QEMU reads
+    /// the volume: it is given `BLOCK_PLUG_TIMEOUT` to answer.
+    fn execute_block_plug<C: qapi::Command>(&mut self, command: &C) -> qapi::ExecuteResult<C> {
+        self.qmp
+            .inner_mut()
+            .get_mut_write()
+            .set_read_timeout(Some(BLOCK_PLUG_TIMEOUT))?;
+
+        let reply = self.qmp.execute(command);
+
+        // As in wait_for_device_deleted(): a failure here only affects the
+        // next QMP read.
+        if let Err(e) = self
+            .qmp
+            .inner_mut()
+            .get_mut_write()
+            .set_read_timeout(Some(Duration::from_millis(DEFAULT_QMP_READ_TIMEOUT)))
+        {
+            warn!(sl!(), "Failed to reset read timeout: {:?}", e);
+        }
+
+        reply
+    }
+
     /// Execute device_add for a block device. On failure, automatically
     /// rolls back the blockdev node added earlier to avoid orphaned resources.
     fn device_add_with_rollback(
@@ -1721,7 +1750,7 @@ impl Qmp {
         driver: &str,
         arguments: Dictionary,
     ) -> Result<()> {
-        if let Err(e) = self.qmp.execute(&qmp::device_add {
+        if let Err(e) = self.execute_block_plug(&qmp::device_add {
             bus,
             id: Some(node_name.to_owned()),
             driver: driver.to_owned(),
@@ -1976,7 +2005,7 @@ impl Qmp {
             self.block_fdsets.insert(node_name.clone(), fdset_ids);
         }
 
-        if let Err(err) = self.qmp.execute(&qapi_qmp::blockdev_add(blockdev_options)) {
+        if let Err(err) = self.execute_block_plug(&qapi_qmp::blockdev_add(blockdev_options)) {
             self.remove_block_fdsets(&node_name);
             return Err(anyhow!("blockdev-add backend {:?}", err));
         }
@@ -2901,6 +2930,77 @@ mod tests {
         assert!(qmp.qmp_stop().is_err());
         thread::sleep(Duration::from_millis(400));
         assert!(!qmp.device_exists("drive-1").unwrap());
+    }
+
+    /// A QEMU whose volume is slow: it answers `slow` only after `delay`.
+    fn slow_volume_qemu(listener: UnixListener, slow: &'static str, delay: Duration) {
+        let (stream, _) = listener.accept().unwrap();
+        let mut replies = stream.try_clone().unwrap();
+        let greeting = json!({"QMP": {
+            "version": {"qemu": {"micro": 0, "minor": 2, "major": 9}, "package": ""},
+            "capabilities": []
+        }});
+        writeln!(replies, "{greeting}").unwrap();
+        // The command that passes a descriptor ends without a newline.
+        for command in serde_json::Deserializer::from_reader(stream).into_iter::<Value>() {
+            let Ok(command) = command else {
+                break;
+            };
+            let name = command["execute"].as_str().unwrap();
+            if name == slow {
+                thread::sleep(delay);
+            }
+            let reply = match name {
+                "add-fd" => json!({"return": {"fdset-id": 1, "fd": 10}}),
+                "qom-list" | "query-named-block-nodes" | "query-fdsets" => json!({"return": []}),
+                _ => json!({"return": {}}),
+            };
+            if writeln!(replies, "{reply}").is_err() {
+                break;
+            }
+        }
+    }
+
+    /// Plugs a disk into a QEMU that takes longer for `slow` than the shim
+    /// waits for the answer to any other command.
+    fn plug_a_slow_volume(slow: &'static str) -> Result<(Option<PciPath>, Option<String>)> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("qmp.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let delay = Duration::from_millis(DEFAULT_QMP_READ_TIMEOUT + 1000);
+        thread::spawn(move || slow_volume_qemu(listener, slow, delay));
+        let disk = dir.path().join("disk");
+        std::fs::write(&disk, [0u8; 512]).unwrap();
+
+        let mut qmp = Qmp::new(path.to_str().unwrap(), || None).unwrap();
+        qmp.hotplug_block_device(
+            VIRTIO_SCSI,
+            1,
+            disk.to_str().unwrap(),
+            "threads",
+            None,
+            false,
+            false,
+            false,
+            0,
+            0,
+            &BlockSourceFormat::Raw,
+            None,
+            None,
+            None,
+        )
+    }
+
+    #[test]
+    fn a_volume_that_is_slow_to_open_is_plugged() {
+        let (_, address) = plug_a_slow_volume("blockdev-add").unwrap();
+        assert_eq!(address.as_deref(), Some("0:1"));
+    }
+
+    #[test]
+    fn a_volume_whose_device_is_slow_to_start_is_plugged() {
+        let (_, address) = plug_a_slow_volume("device_add").unwrap();
+        assert_eq!(address.as_deref(), Some("0:1"));
     }
 
     #[test]

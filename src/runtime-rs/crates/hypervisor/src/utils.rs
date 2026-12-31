@@ -9,7 +9,7 @@ use std::{
     fs::{metadata as fs_metadata, set_permissions, File, OpenOptions, Permissions},
     io::{self, Seek, SeekFrom},
     os::{
-        fd::{BorrowedFd, RawFd},
+        fd::{AsRawFd, BorrowedFd, RawFd},
         unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
     },
     path::{Path, PathBuf},
@@ -29,7 +29,6 @@ use kata_types::{
 use lazy_static::lazy_static;
 use nix::{
     fcntl,
-    sched::{setns, CloneFlags},
     sys::stat,
     unistd::{chown, setgid, setgroups, setuid, Gid, Uid},
 };
@@ -230,11 +229,27 @@ pub fn clear_cloexec(rawfd: RawFd) -> Result<()> {
     Ok(())
 }
 
-pub fn enter_netns(netns_path: &str) -> Result<()> {
-    if !netns_path.is_empty() {
-        let netns =
-            File::open(netns_path).context(anyhow!("open netns path {:?} failed.", netns_path))?;
-        setns(&netns, CloneFlags::CLONE_NEWNET).context("set netns failed")?;
+/// Opens a network namespace for `enter_netns()`. The child of a fork calls
+/// that one; the path is opened, and what fails of it is said, before the
+/// fork.
+pub fn open_netns(netns_path: &str) -> Result<Option<File>> {
+    if netns_path.is_empty() {
+        return Ok(None);
+    }
+
+    File::open(netns_path)
+        .map(Some)
+        .with_context(|| format!("open netns path {netns_path:?} failed."))
+}
+
+/// Moves the calling process into a network namespace. It is called between
+/// the fork and the exec of a VMM, where nothing but system calls is safe:
+/// the shim has other threads, and one of them may hold, at the fork, a lock
+/// that the child then waits for for ever. An error of anyhow takes such a
+/// lock, for its backtrace.
+pub fn enter_netns(netns: &File) -> io::Result<()> {
+    if unsafe { libc::setns(netns.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
+        return Err(io::Error::last_os_error());
     }
 
     Ok(())
@@ -949,6 +964,86 @@ mod tests {
     use super::set_process_credentials_with;
     use super::vmm_user_runtime_dir;
     use super::VMM_USER_UID_UNKNOWN;
+
+    // What runs between the fork and the exec of a VMM may take no lock: the
+    // shim has other threads, and one of them may hold it at the fork. The
+    // child then waits for it for ever, and the shim for the child. The lock
+    // here is that of the backtraces, which an error of anyhow takes in a
+    // shim: it runs with RUST_BACKTRACE=1.
+    #[test]
+    fn a_network_namespace_is_entered_without_a_lock() {
+        use std::backtrace::Backtrace;
+        use std::os::unix::process::CommandExt;
+        use std::process::Command;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        const WORKER: &str = "KATA_TEST_NETNS_WORKER";
+        const NAME: &str = "utils::tests::a_network_namespace_is_entered_without_a_lock";
+
+        if std::env::var_os(WORKER).is_none() {
+            // In a process of its own: with the backtraces on, without the
+            // threads of the other tests, and to be ended if it is stuck.
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .env(WORKER, "1")
+                .env("RUST_BACKTRACE", "1")
+                .status()
+                .unwrap();
+            assert!(
+                status.success(),
+                "a VMM's start waits for a lock between fork and exec: {}",
+                status
+            );
+            return;
+        }
+
+        // A process group of its own: a child that is stuck ends with it.
+        unsafe { libc::setpgid(0, 0) };
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let holders: Vec<_> = (0..4)
+            .map(|_| {
+                let stop = stop.clone();
+                thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        let _ = Backtrace::force_capture().to_string();
+                    }
+                })
+            })
+            .collect();
+
+        let started = Arc::new(AtomicUsize::new(0));
+        let watched = started.clone();
+        thread::spawn(move || loop {
+            let before = watched.load(Ordering::Relaxed);
+            thread::sleep(Duration::from_secs(10));
+            if watched.load(Ordering::Relaxed) == before {
+                eprintln!("start {before} is stuck between fork and exec");
+                unsafe { libc::kill(0, libc::SIGKILL) };
+            }
+        });
+
+        let netns = super::open_netns("/proc/self/ns/net").unwrap().unwrap();
+        for _ in 0..200 {
+            let mut command = Command::new("true");
+            let netns = netns.try_clone().unwrap();
+            unsafe {
+                command.pre_exec(move || {
+                    let _ = super::enter_netns(&netns);
+                    Ok(())
+                });
+            }
+            assert!(command.status().unwrap().success());
+            started.fetch_add(1, Ordering::Relaxed);
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        for holder in holders {
+            holder.join().unwrap();
+        }
+    }
 
     #[test]
     fn a_recorded_vmm_user_is_matched_back_carefully() {
