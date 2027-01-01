@@ -2290,6 +2290,28 @@ impl Qmp {
         }
     }
 
+    /// Removes what a failed hotplug of the block device left in QEMU. The
+    /// device itself is there if QEMU finished `device_add` after the shim
+    /// stopped waiting. The first query fails as long as QEMU has not
+    /// answered the command that timed out.
+    pub fn clear_block_device(&mut self, block_driver: &str, index: u64) -> Result<()> {
+        let node_name = block_node_name(index);
+        if self.device_exists(&node_name)? {
+            return self.hotunplug_block_device(block_driver, index);
+        }
+
+        self.remove_leftover_block_nodes()?;
+        let stays = self
+            .qmp
+            .execute(&qmp::query_named_block_nodes { flat: Some(true) })?
+            .iter()
+            .any(|node| node.node_name.as_deref() == Some(node_name.as_str()));
+        if stays || self.block_fdsets.contains_key(&node_name) {
+            return Err(anyhow!("QEMU still holds the block node {node_name}"));
+        }
+        Ok(())
+    }
+
     /// Hotunplug block device.
     pub fn hotunplug_block_device(&mut self, block_driver: &str, index: u64) -> Result<()> {
         let node_name = block_node_name(index);
@@ -2804,6 +2826,7 @@ pub struct MirrorJob {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rstest::rstest;
     use serde_json::{json, Value};
     use std::io::Write;
     use std::os::unix::net::UnixListener;
@@ -2989,6 +3012,93 @@ mod tests {
             None,
             None,
         )
+    }
+
+    /// A QEMU that plugs `drive-1`, or only its block node, after the shim
+    /// stopped waiting, and then answers to what is asked of it.
+    fn late_plug_qemu(listener: UnixListener, delay: Duration, whole: bool) {
+        let (stream, _) = listener.accept().unwrap();
+        let mut replies = stream.try_clone().unwrap();
+        let greeting = json!({"QMP": {
+            "version": {"qemu": {"micro": 0, "minor": 2, "major": 9}, "package": ""},
+            "capabilities": []
+        }});
+        writeln!(replies, "{greeting}").unwrap();
+        let (mut device, mut node) = (false, false);
+        for command in serde_json::Deserializer::from_reader(stream).into_iter::<Value>() {
+            let Ok(command) = command else {
+                break;
+            };
+            let mut reply = json!({"return": {}});
+            match command["execute"].as_str().unwrap() {
+                "stop" => {
+                    thread::sleep(delay);
+                    (device, node) = (whole, true);
+                }
+                "device_del" => {
+                    device = false;
+                    let event = json!({"event": "DEVICE_DELETED",
+                        "data": {"device": "drive-1", "path": "/machine/peripheral/drive-1"},
+                        "timestamp": {"seconds": 1, "microseconds": 0}});
+                    writeln!(replies, "{event}").unwrap();
+                }
+                "blockdev-del" => node = false,
+                "qom-list" if device => {
+                    reply =
+                        json!({"return": [{"name": "drive-1", "type": "child<virtio-blk-pci>"}]})
+                }
+                "query-named-block-nodes" if node => {
+                    reply = json!({"return": [{
+                        "node-name": "drive-1", "file": "/dev/fdset/1", "drv": "raw",
+                        "ro": false, "encrypted": false, "detect_zeroes": "off",
+                        "backing_file_depth": 0, "write_threshold": 0,
+                        "bps": 0, "bps_rd": 0, "bps_wr": 0,
+                        "iops": 0, "iops_rd": 0, "iops_wr": 0,
+                        "image": {"filename": "/dev/fdset/1", "format": "raw",
+                            "virtual-size": 1 << 30},
+                        "cache": {"writeback": true, "direct": true, "no-flush": false}
+                    }]})
+                }
+                "qom-list" | "query-named-block-nodes" | "query-fdsets" => {
+                    reply = json!({"return": []})
+                }
+                _ => (),
+            }
+            if writeln!(replies, "{reply}").is_err() {
+                break;
+            }
+        }
+        assert!(!device && !node);
+    }
+
+    #[rstest]
+    #[case::device(true)]
+    #[case::only_its_block_node(false)]
+    fn a_disk_that_is_plugged_late_is_cleared(#[case] whole: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("qmp.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let qemu =
+            thread::spawn(move || late_plug_qemu(listener, Duration::from_millis(500), whole));
+
+        let mut qmp = Qmp::new(path.to_str().unwrap(), || None).unwrap();
+        qmp.qmp
+            .inner_mut()
+            .get_mut_write()
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        // The command of the plug; which one it is does not matter here.
+        assert!(qmp.qmp_stop().is_err());
+
+        // QEMU has not answered: nothing is known, nothing is removed.
+        assert!(qmp.clear_block_device("virtio-blk-pci", 1).is_err());
+
+        thread::sleep(Duration::from_millis(600));
+        qmp.clear_block_device("virtio-blk-pci", 1).unwrap();
+        // Nothing is left: to clear it again is no error.
+        qmp.clear_block_device("virtio-blk-pci", 1).unwrap();
+        drop(qmp);
+        qemu.join().unwrap();
     }
 
     #[test]

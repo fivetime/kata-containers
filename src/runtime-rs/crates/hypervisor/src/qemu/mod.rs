@@ -145,6 +145,11 @@ impl Hypervisor for Qemu {
         inner.remove_device(device).await
     }
 
+    async fn clear_block_device(&self, device: DeviceType) -> Result<()> {
+        let mut inner = self.inner.write().await;
+        inner.clear_block_device(device).await
+    }
+
     async fn update_device(&self, device: DeviceType) -> Result<()> {
         let mut inner = self.inner.write().await;
         inner.update_device(device).await

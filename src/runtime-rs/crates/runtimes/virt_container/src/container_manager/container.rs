@@ -1214,6 +1214,11 @@ impl Container {
             if prior.request != request || prior.metadata_identity != metadata_identity {
                 return Err(anyhow!("volume_update_conflict: request ID reused"));
             }
+            // The insertion failed. The device manager inserts the volume
+            // again only once the hypervisor has nothing left of it.
+            if prior.volume.is_none() && !paused {
+                self.bind_native_volume(&mut inner, &request).await?;
+            }
         } else {
             if inner.live_volumes.values().any(|v| {
                 !v.detach.as_ref().is_some_and(|d| d.complete)
@@ -1246,7 +1251,7 @@ impl Container {
                 ));
             }
             // Reserve before native insertion: an insertion error can be partial.
-            // A retry must not blindly insert again after ambiguous failure.
+            // A retry inserts again only what the hypervisor has not.
             inner.live_volumes.insert(
                 request.request_id.clone(),
                 PendingVolume {

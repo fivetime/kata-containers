@@ -2104,6 +2104,15 @@ impl QemuInner {
         Ok(())
     }
 
+    /// See Hypervisor::clear_block_device().
+    pub(crate) async fn clear_block_device(&mut self, device: DeviceType) -> Result<()> {
+        let (Some(qmp), DeviceType::BlockModern(block_device)) = (&mut self.qmp, &device) else {
+            return Ok(());
+        };
+        let index = block_device.lock().await.config.index;
+        qmp.clear_block_device(&self.config.blockdev_info.block_device_driver, index)
+    }
+
     async fn hotunplug_device(&mut self, device: &DeviceType) -> Result<()> {
         let qmp = match self.qmp {
             Some(ref mut qmp) => qmp,
