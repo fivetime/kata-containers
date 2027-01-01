@@ -572,6 +572,13 @@ reconnect_timeout_ms = 3000
 # Defaults to @DEFCREATECONTAINERTIMEOUT@ second(s)
 create_container_timeout = @DEFCREATECONTAINERTIMEOUT@
 
+# The vsock port on which the agent forwards ports of the pod, for
+# `kubectl port-forward`. The runtime writes where the container engine
+# connects to into the file "port-forward" of the sandbox's directory under
+# /run/kata, and the engine has to be told to look there.
+# (default: 0, no port forwarding)
+#port_forward_port = 1028
+
 [agent.@PROJECT_TYPE@.mem_agent]
 # Control the mem-agent function enable or disable.
 # Default to false
