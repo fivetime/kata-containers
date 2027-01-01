@@ -514,7 +514,10 @@ impl VmmInstance {
         match self.send_request(vmm_action) {
             Ok(vmm_outcome) => match *vmm_outcome {
                 Ok(vmm_data) => Ok(vmm_data),
-                Err(vmm_action_error) => Err(anyhow!("vmm action error: {:?}", vmm_action_error)),
+                Err(vmm_action_error) => {
+                    let message = format!("vmm action error: {vmm_action_error:?}");
+                    Err(anyhow::Error::new(vmm_action_error).context(message))
+                }
             },
             Err(e) => Err(e),
         }

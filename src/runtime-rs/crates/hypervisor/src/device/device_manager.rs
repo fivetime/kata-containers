@@ -20,8 +20,8 @@ use tokio::sync::{Mutex, RwLock};
 use crate::{
     vfio_device::{VfioDeviceModernHandle, VfioDeviceType},
     vhost_user_blk::VhostUserBlkDevice,
-    BlockConfigModern, BlockDeviceModernHandle, HybridVsockDevice, Hypervisor, NetworkDevice,
-    PCIePortDevice, ProtectionDevice, ShareFsDevice, VfioDevice, VhostUserConfig,
+    BlockConfigModern, BlockDeviceModern, BlockDeviceModernHandle, HybridVsockDevice, Hypervisor,
+    NetworkDevice, PCIePortDevice, ProtectionDevice, ShareFsDevice, VfioDevice, VhostUserConfig,
     VhostUserNetDevice, VsockDevice, KATA_BLK_DEV_TYPE, KATA_CCW_DEV_TYPE, KATA_MMIO_BLK_DEV_TYPE,
     KATA_NVDIMM_DEV_TYPE, KATA_SCSI_DEV_TYPE, VIRTIO_BLOCK_CCW, VIRTIO_BLOCK_MMIO,
     VIRTIO_BLOCK_PCI, VIRTIO_PMEM,
@@ -142,6 +142,17 @@ pub struct DeviceManager {
     hypervisor: Arc<dyn Hypervisor>,
     shared_info: SharedInfo,
     pcie_topology: Option<PCIeTopology>,
+    /// Block devices whose attach failed and that the hypervisor has not
+    /// confirmed to be gone. Each keeps its index until then.
+    failed_blocks: Vec<FailedBlock>,
+}
+
+#[derive(Debug)]
+struct FailedBlock {
+    device: Arc<Mutex<BlockDeviceModern>>,
+    path: String,
+    index: u64,
+    is_pmem: bool,
 }
 
 impl DeviceManager {
@@ -155,6 +166,7 @@ impl DeviceManager {
             hypervisor,
             shared_info: SharedInfo::new().await,
             pcie_topology: PCIeTopology::new(topo_config),
+            failed_blocks: Vec::new(),
         })
     }
 
@@ -208,6 +220,27 @@ impl DeviceManager {
         self.hypervisor.hypervisor_config().await.shared_fs
     }
 
+    /// Have the hypervisor clear the block devices whose attach failed. One
+    /// it cannot clear yet is kept and tried again when the next block device
+    /// is added or a device removed.
+    async fn clear_failed_blocks(&mut self) {
+        for failed in std::mem::take(&mut self.failed_blocks) {
+            let device = DeviceType::BlockModern(failed.device.clone());
+            match self.hypervisor.clear_block_device(device).await {
+                Ok(()) => self
+                    .shared_info
+                    .release_device_index(failed.index, failed.is_pmem),
+                Err(error) => {
+                    warn!(
+                        sl!(),
+                        "what is left of block device {} stays: {:?}", failed.path, error
+                    );
+                    self.failed_blocks.push(failed);
+                }
+            }
+        }
+    }
+
     async fn try_add_device(&mut self, device_id: &str) -> Result<()> {
         // find the device
         let device = self
@@ -237,11 +270,20 @@ impl DeviceManager {
                         .release_device_index(device.config.index, false);
                 }
                 DeviceType::BlockModern(device) => {
-                    let (index, is_pmem) = {
+                    let (path, index, is_pmem) = {
                         let cfg = &device.lock().await.config;
-                        (cfg.index, cfg.driver_option == *KATA_NVDIMM_DEV_TYPE)
+                        (
+                            cfg.path_on_host.clone(),
+                            cfg.index,
+                            cfg.driver_option == *KATA_NVDIMM_DEV_TYPE,
+                        )
                     };
-                    self.shared_info.release_device_index(index, is_pmem);
+                    self.failed_blocks.push(FailedBlock {
+                        device,
+                        path,
+                        index,
+                        is_pmem,
+                    });
                 }
                 _ => {
                     debug!(sl!(), "no need to do release device index.");
@@ -250,6 +292,7 @@ impl DeviceManager {
 
             drop(device_guard);
             self.devices.remove(device_id);
+            self.clear_failed_blocks().await;
 
             return Err(e);
         }
@@ -311,6 +354,7 @@ impl DeviceManager {
 
             drop(device_guard);
             self.devices.remove(device_id);
+            self.clear_failed_blocks().await;
 
             return Ok(());
         }
@@ -474,6 +518,19 @@ impl DeviceManager {
                         }
                     }
                     return Ok(device_matched_id);
+                }
+
+                // The same volume is not plugged twice.
+                self.clear_failed_blocks().await;
+                if self
+                    .failed_blocks
+                    .iter()
+                    .any(|failed| failed.path == config.path_on_host)
+                {
+                    return Err(anyhow!(
+                        "volume_update_pending: the hypervisor has not settled the last attach of {}",
+                        config.path_on_host
+                    ));
                 }
 
                 self.create_block_device_modern(config, device_id.clone())

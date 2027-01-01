@@ -11,6 +11,7 @@ use api_client::simple_api_full_command_with_fds_and_response;
 use serde::{Deserialize, Serialize};
 use std::num::NonZeroU64;
 use std::os::{fd::RawFd, unix::net::UnixStream};
+use std::sync::Arc;
 use tokio::sync::Mutex;
 use tokio::task;
 
@@ -21,7 +22,10 @@ use tokio::task;
 /// concurrent requests on the same stream corrupt the response framing.
 /// Wrapping the socket in a `Mutex` ensures only one request-response cycle
 /// is in flight at a time.
-pub type ApiSocket = Mutex<Option<UnixStream>>;
+///
+/// It is shared with the task that waits for the response: a caller that
+/// stops waiting leaves the lock with that task.
+pub type ApiSocket = Arc<Mutex<Option<UnixStream>>>;
 
 /// Execute a CH API command while holding the API socket lock.
 ///
@@ -35,14 +39,16 @@ async fn api_command(
     body: Option<String>,
     fds: Option<Vec<RawFd>>,
 ) -> Result<Option<String>> {
-    let _guard = api_socket.lock().await;
-    let mut socket = _guard
+    let guard = api_socket.clone().lock_owned().await;
+    let mut socket = guard
         .as_ref()
         .ok_or_else(|| anyhow!("missing api socket"))?
         .try_clone()
         .context("clone api socket")?;
 
     let result = task::spawn_blocking(move || -> Result<Option<String>> {
+        // Released when the response was read, also if nobody waits for it.
+        let _guard = guard;
         let response = simple_api_full_command_with_fds_and_response(
             &mut socket,
             method,
