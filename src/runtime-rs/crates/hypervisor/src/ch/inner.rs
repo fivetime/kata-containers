@@ -74,6 +74,8 @@ pub struct CloudHypervisorInner {
     /// The disks, by path, the VM should arrive with and none was bound of.
     /// The root and passed-through volumes are never bound and stay here.
     pub(crate) awaited_disks: std::collections::HashSet<String>,
+    /// The disks, by path, the VMM did not say in time whether it added.
+    pub(crate) unanswered_disks: std::collections::HashSet<String>,
 
     /// Nova Kata (ADR-064): the host user of the VMM, held as long as the
     /// shim may have one running, and the tree of the running VMM.
@@ -97,7 +99,7 @@ impl CloudHypervisorInner {
         let (tx, rx) = channel(true);
 
         Self {
-            api_socket: ApiSocket::new(None),
+            api_socket: ApiSocket::default(),
             extra_args: None,
 
             process: None,
@@ -120,6 +122,7 @@ impl CloudHypervisorInner {
             guest_memory_block_size_mb: 0,
             incoming: None,
             awaited_disks: Default::default(),
+            unanswered_disks: Default::default(),
             transfer: None,
             bridge: None,
             migration_tasks: vec![],
