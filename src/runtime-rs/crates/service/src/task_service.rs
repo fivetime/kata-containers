@@ -19,6 +19,8 @@ use ttrpc::{self, r#async::TtrpcContext};
 
 use runtimes::RuntimeHandlerManager;
 
+use crate::reply::error_text;
+
 pub(crate) struct TaskService {
     handler: Arc<RuntimeHandlerManager>,
 }
@@ -66,7 +68,10 @@ fn task_error_to_ttrpc(err: anyhow::Error) -> ttrpc::Error {
             ttrpc::Code::NOT_FOUND,
             format!("{err:#}"),
         )),
-        _ => ttrpc::Error::Others(format!("failed to handle message {err:?}")),
+        _ => {
+            warn!(sl!(), "failed to handle message {:?}", err);
+            ttrpc::Error::Others(format!("failed to handle message {}", error_text(&err)))
+        }
     }
 }
 
@@ -137,7 +142,7 @@ mod tests {
             anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
         ] {
             let err = err.context("kill process");
-            let message = format!("failed to handle message {err:?}");
+            let message = format!("failed to handle message {}", error_text(&err));
             match task_error_to_ttrpc(err) {
                 ttrpc::Error::Others(actual) => assert_eq!(actual, message),
                 err => panic!("expected the generic error, got {:?}", err),
