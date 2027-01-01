@@ -16,6 +16,8 @@ use ttrpc::{self, r#async::TtrpcContext};
 
 use runtimes::RuntimeHandlerManager;
 
+use crate::reply::error_text;
+
 pub(crate) struct TaskService {
     handler: Arc<RuntimeHandlerManager>,
 }
@@ -41,11 +43,10 @@ impl TaskService {
         })?;
         let logger = sl!().new(o!("stream id" =>  ctx.mh.stream_id));
         debug!(logger, "====> task service {:?}", &r);
-        let resp = self
-            .handler
-            .handler_task_message(r)
-            .await
-            .map_err(|err| ttrpc::Error::Others(format!("failed to handle message {err:?}")))?;
+        let resp = self.handler.handler_task_message(r).await.map_err(|err| {
+            warn!(logger, "failed to handle message {:?}", err);
+            ttrpc::Error::Others(format!("failed to handle message {}", error_text(&err)))
+        })?;
         debug!(logger, "<==== task service {:?}", &resp);
         resp.try_into()
             .map_err(|err| ttrpc::Error::Others(format!("failed to translate to shim {err:?}")))

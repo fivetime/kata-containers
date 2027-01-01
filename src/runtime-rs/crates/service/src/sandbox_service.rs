@@ -15,6 +15,8 @@ use containerd_shim_protos::{sandbox_api, sandbox_async};
 use runtimes::RuntimeHandlerManager;
 use ttrpc::{self, r#async::TtrpcContext};
 
+use crate::reply::error_text;
+
 pub(crate) struct SandboxService {
     handler: Arc<RuntimeHandlerManager>,
 }
@@ -45,7 +47,9 @@ impl SandboxService {
             .handler_sandbox_message(r)
             .await
             .map_err(|err| {
-                ttrpc::Error::Others(format!("failed to handle sandbox message {err:?}"))
+                warn!(logger, "failed to handle sandbox message {:?}", err);
+                let text = error_text(&err);
+                ttrpc::Error::Others(format!("failed to handle sandbox message {text}"))
             })?;
         debug!(logger, "<==== sandbox service {:?}", &resp);
         resp.try_into()
