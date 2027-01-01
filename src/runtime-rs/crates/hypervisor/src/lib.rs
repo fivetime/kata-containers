@@ -162,6 +162,13 @@ pub trait Hypervisor: std::fmt::Debug + Send + Sync {
     async fn add_device(&self, device: DeviceType) -> Result<DeviceType>;
     async fn remove_device(&self, device: DeviceType) -> Result<()>;
     async fn update_device(&self, device: DeviceType) -> Result<()>;
+    /// Make sure the VM has nothing of a block device whose add_device
+    /// failed. A VMM that reads a slow volume may plug it after the shim
+    /// stopped waiting; such a device is removed. An error says that it is
+    /// not known to be gone, or that the VMM has not answered yet.
+    async fn clear_block_device(&self, _device: DeviceType) -> Result<()> {
+        Ok(())
+    }
     /// Nova Kata (ADR-044): whether remove_network_device takes a virtio-net
     /// device from the running guest. remove_device never does: it is the
     /// teardown of a sandbox that stops.

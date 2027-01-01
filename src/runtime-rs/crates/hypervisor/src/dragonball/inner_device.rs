@@ -21,11 +21,11 @@ use dbs_utils::net::MacAddr;
 use dragonball::api::v1::VhostUserConfig as DragonballVhostUserConfig;
 use dragonball::api::v1::{
     BlockDeviceConfigInfo, FsDeviceConfigInfo, FsMountConfigInfo, NetworkInterfaceConfig,
-    VsockDeviceConfigInfo,
+    VmmActionError, VsockDeviceConfigInfo,
 };
 use dragonball::config_manager::{RateLimiterConfigInfo, TokenBucketConfigInfo};
 use dragonball::device_manager::{
-    blk_dev_mgr::BlockDeviceType,
+    blk_dev_mgr::{BlockDeviceError, BlockDeviceType},
     pmem_dev_mgr::PmemDeviceConfigInfo,
     vfio_dev_mgr::{HostDeviceConfig, VfioPciDeviceConfig},
 };
@@ -42,6 +42,16 @@ const DEFAULT_VIRTIO_FS_QUEUE_SIZE: i32 = 1024;
 
 const VIRTIO_FS: &str = "virtio-fs";
 const INLINE_VIRTIO_FS: &str = "inline-virtio-fs";
+
+/// Whether the VMM refused because it has no such drive.
+fn is_unknown_drive(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<VmmActionError>(),
+            Some(VmmActionError::Block(BlockDeviceError::InvalidDeviceId(_)))
+        )
+    })
+}
 
 /// The rate limiter of a disk with limits of its own (openstack-nova-kata
 /// ADR-051). A bucket of size 0 limits nothing, as for the sandbox's.
@@ -68,6 +78,22 @@ fn dragonball_rate_limiter(limits: &crate::BlockIoLimits) -> Result<RateLimiterC
 mod nova_volume_qos_tests {
     use super::*;
     use crate::BlockIoLimits;
+
+    #[test]
+    fn a_drive_the_vmm_does_not_have_is_told_from_other_errors() {
+        let error = |cause| {
+            anyhow::Error::new(VmmActionError::Block(cause))
+                .context("vmm action error")
+                .context("remove block device")
+        };
+        assert!(is_unknown_drive(&error(BlockDeviceError::InvalidDeviceId(
+            "drive".into()
+        ))));
+        assert!(!is_unknown_drive(&error(
+            BlockDeviceError::UpdateNotAllowedPostBoot
+        )));
+        assert!(!is_unknown_drive(&anyhow!("timed out")));
+    }
 
     #[test]
     fn nova_volume_qos_dragonball_rate_limiter() {
@@ -334,6 +360,22 @@ impl DragonballInner {
                 self.remove_vfio_device(hostdev_id)
             }
             _ => Err(anyhow!("unsupported device {:?}", device)),
+        }
+    }
+
+    /// See Hypervisor::clear_block_device(). The VMM keeps a drive whose
+    /// plug the guest did not answer in time.
+    pub(crate) async fn clear_block_device(&mut self, device: DeviceType) -> Result<()> {
+        let DeviceType::BlockModern(block_device) = device else {
+            return Ok(());
+        };
+        if self.state != VmmState::VmRunning {
+            return Ok(());
+        }
+        let device_id = block_device.lock().await.device_id.clone();
+        match self.remove_block_drive(&device_id) {
+            Err(error) if is_unknown_drive(&error) => Ok(()),
+            result => result,
         }
     }
 

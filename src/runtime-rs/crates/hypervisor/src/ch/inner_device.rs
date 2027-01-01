@@ -48,10 +48,35 @@ use std::os::fd::IntoRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::Mutex;
 use virtio_bindings::bindings::virtio_blk::VIRTIO_BLK_ID_BYTES;
 
 const VIRTIO_FS: &str = "virtio-fs";
+
+// The VMM reads the volume before it answers that the disk was added.
+const BLOCK_PLUG_TIMEOUT: Duration = Duration::from_secs(60);
+// For the answer to a query, and for the guest to release a disk.
+const BLOCK_CLEAR_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The VMM's name of the one disk the VM has at `path`.
+fn disk_at(info: &ch_config::VmInfo, path: &str) -> Result<Option<String>> {
+    let disks: Vec<_> = info
+        .config
+        .disks
+        .iter()
+        .flatten()
+        .filter(|disk| disk.path.as_deref() == Some(Path::new(path)))
+        .collect();
+    match disks.as_slice() {
+        [] => Ok(None),
+        [disk] => match &disk.id {
+            Some(id) => Ok(Some(id.clone())),
+            None => Err(anyhow!("the VMM has no name for {path}")),
+        },
+        _ => Err(anyhow!("the VM has {} disks at {path}", disks.len())),
+    }
+}
 
 // Nova Kata (ADR-044): the key of a network device in `device_ids`, where
 // block and VFIO devices are kept by their device id.
@@ -410,9 +435,24 @@ impl CloudHypervisorInner {
 
         let disk_config = self.make_disk_config(&config)?;
 
-        let response = match cloud_hypervisor_vm_blockdev_add(&self.api_socket, disk_config).await {
-            Ok(response) => response,
-            Err(error) => {
+        let added = tokio::time::timeout(
+            BLOCK_PLUG_TIMEOUT,
+            cloud_hypervisor_vm_blockdev_add(&self.api_socket, disk_config),
+        )
+        .await;
+        let response = match added {
+            Ok(Ok(response)) => response,
+            Err(_) => {
+                // The VMM may add it yet: its file stays in the tree.
+                self.unanswered_disks
+                    .insert(config.path_on_host.clone(), None);
+                return Err(anyhow!(
+                    "the VMM did not add {} within {:?}",
+                    config.path_on_host,
+                    BLOCK_PLUG_TIMEOUT
+                ));
+            }
+            Ok(Err(error)) => {
                 // The VMM has not this disk.
                 if let Some(tree) = &self.vmm_tree {
                     if let Err(error) = tree.remove_disk(&config.path_on_host) {
@@ -437,6 +477,59 @@ impl CloudHypervisorInner {
         }
 
         Ok(DeviceType::BlockModern(device))
+    }
+
+    /// See Hypervisor::clear_block_device(). A disk the VMM refused is not
+    /// there; one it did not answer for is looked for by its path.
+    pub(crate) async fn clear_block_device(&mut self, device: DeviceType) -> Result<()> {
+        let DeviceType::BlockModern(block) = device else {
+            return Ok(());
+        };
+        let path = block.lock().await.config.path_on_host.clone();
+        if !self.unanswered_disks.contains_key(&path) {
+            return Ok(());
+        }
+        tokio::time::timeout(BLOCK_CLEAR_TIMEOUT, self.remove_unanswered_disk(&path))
+            .await
+            .map_err(|_| anyhow!("the VMM has not answered for {path}, or still has it"))??;
+        if let Some(tree) = &self.vmm_tree {
+            tree.remove_disk(&path)?;
+        }
+        self.unanswered_disks.remove(&path);
+        Ok(())
+    }
+
+    async fn remove_unanswered_disk(&mut self, path: &str) -> Result<()> {
+        let id = match self.unanswered_disks.get(path).cloned().flatten() {
+            Some(id) => id,
+            None => {
+                let info = cloud_hypervisor_vm_info(&self.api_socket).await?;
+                let Some(id) = disk_at(&info, path)? else {
+                    return Ok(());
+                };
+                // The VMM's configuration is without the disk as soon as its
+                // removal began: from now on it is known by its name.
+                self.unanswered_disks
+                    .insert(path.to_string(), Some(id.clone()));
+                let rm_data = VmRemoveDeviceData { id: id.clone() };
+                if let Err(error) =
+                    cloud_hypervisor_vm_device_remove(&self.api_socket, rm_data).await
+                {
+                    self.unanswered_disks.insert(path.to_string(), None);
+                    return Err(error);
+                }
+                id
+            }
+        };
+        // The VMM lists the disk's device until the guest released it.
+        while cloud_hypervisor_vm_info(&self.api_socket)
+            .await?
+            .device_tree
+            .is_some_and(|tree| tree.contains_key(&id))
+        {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Ok(())
     }
 
     async fn handle_network_device(&mut self, device: NetworkDevice) -> Result<DeviceType> {
@@ -901,6 +994,115 @@ mod tests {
         assert!(ch.pending_devices.is_empty());
     }
 
+    /// Answers the requests in turn and returns their request lines.
+    fn vmm_that_answers(
+        mut stream: std::os::unix::net::UnixStream,
+        answers: Vec<Option<ch_config::VmInfo>>,
+    ) -> std::thread::JoinHandle<Vec<String>> {
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let mut requests = vec![];
+            for answer in answers {
+                let mut request = String::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    let n = stream.read(&mut buf).unwrap();
+                    assert_ne!(n, 0, "no request, only {request:?}");
+                    request.push_str(std::str::from_utf8(&buf[..n]).unwrap());
+                    let Some((head, body)) = request.split_once("\r\n\r\n") else {
+                        continue;
+                    };
+                    let length = head
+                        .lines()
+                        .find_map(|line| line.strip_prefix("Content-Length: "))
+                        .map_or(0, |length| length.trim().parse().unwrap());
+                    if body.len() >= length {
+                        break;
+                    }
+                }
+                requests.push(request.lines().next().unwrap().to_string());
+                let response = match answer {
+                    Some(info) => {
+                        let body = serde_json::to_string(&info).unwrap();
+                        format!(
+                            "HTTP/1.1 200 \r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                    None => "HTTP/1.1 204 \r\n\r\n".to_string(),
+                };
+                stream.write_all(response.as_bytes()).unwrap();
+            }
+            requests
+        })
+    }
+
+    /// A disk the VMM added after the shim stopped waiting is removed, and
+    /// is gone only when the guest released it.
+    #[actix_rt::test]
+    async fn a_volume_added_late_is_cleared() {
+        let mut plugged = ch_config::VmInfo::default();
+        // Zero is left out of the JSON, which cannot be read back then.
+        plugged.config.cpus.max_phys_bits = 46;
+        plugged.config.disks = Some(vec![DiskConfig {
+            path: Some("/dev/slow".into()),
+            id: Some("_disk7".into()),
+            ..Default::default()
+        }]);
+        plugged.device_tree = Some(std::collections::HashMap::from([(
+            "_disk7".to_string(),
+            ch_config::DeviceNode::default(),
+        )]));
+        let mut leaving = plugged.clone();
+        leaving.config.disks = None;
+        let mut gone = leaving.clone();
+        gone.device_tree = None;
+
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let vmm = vmm_that_answers(
+            theirs,
+            vec![
+                Some(plugged),
+                None,
+                Some(leaving.clone()),
+                Some(gone.clone()),
+                Some(leaving),
+                Some(gone),
+            ],
+        );
+        let mut ch = CloudHypervisorInner {
+            api_socket: Arc::new(Mutex::new(Some(ours))),
+            ..Default::default()
+        };
+        let device = || {
+            DeviceType::BlockModern(Arc::new(Mutex::new(BlockDeviceModern {
+                device_id: "dev1".into(),
+                attach_count: 0,
+                config: BlockConfigModern {
+                    path_on_host: "/dev/slow".into(),
+                    ..Default::default()
+                },
+            })))
+        };
+        // The VMM answered for it: nothing is asked and nothing removed.
+        ch.clear_block_device(device()).await.unwrap();
+
+        ch.unanswered_disks.insert("/dev/slow".into(), None);
+        ch.clear_block_device(device()).await.unwrap();
+        assert!(ch.unanswered_disks.is_empty());
+
+        // The guest had not released it in time: its removal began, and the
+        // VMM's configuration is without it.
+        ch.unanswered_disks
+            .insert("/dev/slow".into(), Some("_disk7".into()));
+        ch.clear_block_device(device()).await.unwrap();
+        assert!(ch.unanswered_disks.is_empty());
+
+        let requests = vmm.join().unwrap();
+        let removals = requests.iter().filter(|r| r.contains("vm.remove-device"));
+        assert_eq!(removals.count(), 1);
+    }
+
     /// A block device that has become larger is announced to the VM with the
     /// size it has on the host, by the name Cloud Hypervisor gave the disk.
     #[actix_rt::test]
@@ -921,7 +1123,7 @@ mod tests {
 
         let (ours, mut theirs) = std::os::unix::net::UnixStream::pair().unwrap();
         let mut ch = CloudHypervisorInner {
-            api_socket: Mutex::new(Some(ours)),
+            api_socket: Arc::new(Mutex::new(Some(ours))),
             ..Default::default()
         };
         // Not plugged: nothing may be sent.
