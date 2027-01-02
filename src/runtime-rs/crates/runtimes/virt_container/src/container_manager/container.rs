@@ -23,7 +23,7 @@ use kata_types::{
     config::TomlConfig,
     container::update_ocispec_annotations,
     k8s::{self, container_type},
-    mount::kata_guest_sandbox_dir,
+    mount::{kata_guest_sandbox_dir, KATA_VOLUME_OWNERSHIP_PENDING},
 };
 use oci_spec::runtime as oci;
 
@@ -456,10 +456,32 @@ impl Container {
                 "container {} is in the guest that arrives", &config.container_id
             );
         } else {
-            self.agent
-                .create_container(r)
-                .await
-                .context("agent create container")?;
+            let created = self.agent.create_container(r).await;
+            let device_manager = self.resource_manager.get_device_manager().await;
+            let pending = created
+                .as_ref()
+                .is_err_and(|e| format!("{e:#}").contains(KATA_VOLUME_OWNERSHIP_PENDING));
+            for volume in inner.volumes.iter() {
+                let Ok(Some(device_id)) = volume.get_device_id() else {
+                    continue;
+                };
+                let mut device_manager = device_manager.write().await;
+                // The guest goes on giving a volume to its group, and the
+                // cleanup of this container would take its disk away. With a
+                // container that has it, the disk is this container's again.
+                let kept = match (pending, created.is_ok()) {
+                    (true, _) => device_manager.hold_device(&device_id).await,
+                    (false, true) => device_manager.release_held_device(&device_id).await,
+                    (false, false) => Ok(()),
+                };
+                if let Err(e) = kept {
+                    warn!(
+                        sl!(),
+                        "failed to keep or release the device {}: {:#}", device_id, e
+                    );
+                }
+            }
+            created.context("agent create container")?;
         }
         self.resource_manager.dump().await;
         Ok(())

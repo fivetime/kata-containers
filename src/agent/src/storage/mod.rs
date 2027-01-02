@@ -9,7 +9,7 @@ use std::fs;
 use std::os::fd::AsFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -17,7 +17,10 @@ use anyhow::{anyhow, Context, Result};
 use kata_sys_util::mount::{
     create_mount_destination, parse_mount_flags, parse_mount_options, Error as MountError,
 };
-use kata_types::mount::{StorageDevice, StorageHandlerManager, KATA_SHAREDFS_GUEST_PREMOUNT_TAG};
+use kata_types::mount::{
+    StorageDevice, StorageHandlerManager, KATA_SHAREDFS_GUEST_PREMOUNT_TAG,
+    KATA_VOLUME_OWNERSHIP_PENDING,
+};
 use nix::mount::MsFlags;
 use nix::unistd::{Gid, Uid};
 use protocols::agent::Storage;
@@ -65,9 +68,35 @@ const MODE_SETGID: u32 = 0o2000;
 /// stop. The change looks at the flag before every file.
 const OWNERSHIP_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// What of the time of a request is kept for the rest of it, when a change of
+/// ownership is waited for: at most this, and at most a quarter.
+const OWNERSHIP_PATIENCE_MARGIN: Duration = Duration::from_secs(5);
+
 lazy_static! {
     static ref STORAGE_MOUNT_LOCKS: std::sync::Mutex<HashMap<PathBuf, Weak<Mutex<()>>>> =
         std::sync::Mutex::new(HashMap::new());
+    /// The changes of ownership that are under way or were not asked after
+    /// yet, by the mount point of their volume.
+    static ref OWNERSHIP_JOBS: std::sync::Mutex<HashMap<String, OwnershipJob>> =
+        std::sync::Mutex::new(HashMap::new());
+    /// The changes of ownership that were done in this sandbox: the mount
+    /// point, the group and whether the volume is read only. A volume is
+    /// given to the group of its pod once, as the kubelet does it, and not
+    /// again for a container that starts anew.
+    static ref OWNERSHIP_DONE: std::sync::Mutex<HashSet<(String, u32, bool)>> =
+        std::sync::Mutex::new(HashSet::new());
+}
+
+tokio::task_local! {
+    /// Until when the request of this task waits for a change of ownership.
+    /// Without it, as outside the creation of a container, to its end.
+    pub static OWNERSHIP_PATIENCE: Option<Instant>;
+}
+
+/// The patience of a request the runtime waits `timeout_nano` for.
+pub fn ownership_patience(timeout_nano: i64) -> Option<Instant> {
+    let timeout = Duration::from_nanos(u64::try_from(timeout_nano).ok().filter(|t| *t > 0)?);
+    Some(Instant::now() + timeout - OWNERSHIP_PATIENCE_MARGIN.min(timeout / 4))
 }
 
 #[derive(Debug)]
@@ -373,7 +402,9 @@ pub async fn add_storages(
                     mount_list.push(p.to_string());
                 }
             }
-            // The device already exists.
+            // The device already exists, but its files may not be the
+            // group's yet.
+            await_ownership(sandbox, &path, &logger).await?;
             continue;
         }
 
@@ -417,6 +448,7 @@ pub async fn add_storages(
                         mount_list.push(p.to_string());
                     }
                 }
+                await_ownership(sandbox, &path, &logger).await?;
             }
             Err(e) => {
                 error!(logger, "failed to create device for storage"; "error" => ?e);
@@ -703,25 +735,45 @@ struct OwnershipChange {
     read_only: bool,
 }
 
-/// What a change of ownership has looked at, and what it had to change.
+/// What a change of ownership has looked at and had to change so far, and
+/// whether it is to stop.
 #[derive(Debug, Default)]
-struct OwnershipChanged {
-    entries: u64,
-    changed: u64,
+struct OwnershipProgress {
+    entries: AtomicU64,
+    changed: AtomicU64,
+    stop: AtomicBool,
+}
+
+/// A change of ownership that runs on a thread of its own.
+struct OwnershipJob {
+    progress: Arc<OwnershipProgress>,
+    /// Its result, when it has ended.
+    done: tokio::sync::watch::Receiver<Option<std::result::Result<(), String>>>,
+    /// Whether the sandbox holds the storage for it, when no container does.
+    held: bool,
+}
+
+/// How far a change of ownership is.
+#[derive(Debug, PartialEq)]
+enum OwnershipState {
+    /// There is none to ask after.
+    Unknown,
+    /// Not through when the patience of the request was, after so many entries.
+    Pending(u64),
+    Done(std::result::Result<(), String>),
 }
 
 impl OwnershipChange {
-    fn run(&self, stop: &AtomicBool) -> Result<OwnershipChanged> {
-        let mut changed = OwnershipChanged::default();
-        change_ownership_below(
-            &self.path,
-            self.uid,
-            self.gid,
+    fn run(&self, progress: &OwnershipProgress) -> Result<()> {
+        change_ownership_below(&self.path, self.uid, self.gid, self.read_only, progress)
+    }
+
+    fn done_key(&self) -> (String, u32, bool) {
+        (
+            self.path.display().to_string(),
+            self.gid.map_or(u32::MAX, Gid::as_raw),
             self.read_only,
-            stop,
-            &mut changed,
-        )?;
-        Ok(changed)
+        )
     }
 }
 
@@ -779,45 +831,200 @@ pub fn set_ownership(logger: &Logger, storage: &Storage) -> Result<()> {
     let logger = logger.new(o!("subsystem" => "mount", "fn" => "set_ownership"));
 
     if let Some(change) = ownership_change(&logger, storage)? {
-        change.run(&AtomicBool::new(false))?;
+        change.run(&OwnershipProgress::default())?;
     }
     Ok(())
 }
 
-/// set_ownership() for a volume that may have millions of files. The change
-/// runs on a thread of its own: on a worker it kept an agent with one CPU
-/// from answering anything, the removal of the container that waits for it
-/// too. It stops when the request is given up, before the caller unmounts the
-/// volume: nothing else would stop it, and the volume would stay in use.
+/// set_ownership() for a volume that may have millions of files, which take
+/// minutes, and longer than the runtime waits for a container.
+///
+/// The change runs on a thread of its own: on a worker it kept an agent with
+/// one CPU from answering anything. It is waited for as long as the request
+/// has patience. If it is not through then, this returns all the same, and
+/// await_ownership() says so: the volume stays mounted, the change goes on,
+/// and the next request for the volume waits for the same change.
 pub async fn set_ownership_stoppable(logger: &Logger, storage: &Storage) -> Result<()> {
     let logger = logger.new(o!("subsystem" => "mount", "fn" => "set_ownership"));
 
     let Some(change) = ownership_change(&logger, storage)? else {
         return Ok(());
     };
+    let done_key = change.done_key();
+    if ownership_done().contains(&done_key) {
+        info!(logger, "the volume was given to its group in this sandbox already";
+            "mount-path" => &storage.mount_point);
+        return Ok(());
+    }
+
+    let path = storage.mount_point.clone();
     let started = Instant::now();
-    let stop = Arc::new(AtomicBool::new(false));
+    let progress = Arc::new(OwnershipProgress::default());
+    let (tell, done) = tokio::sync::watch::channel(None);
     let (walking, walked) = std::sync::mpsc::channel::<()>();
-    let walk = {
-        let stop = stop.clone();
+    {
+        let progress = progress.clone();
+        let logger = logger.clone();
+        let path = path.clone();
         tokio::task::spawn_blocking(move || {
             let _walking = walking;
-            change.run(&stop)
-        })
-    };
-    let _stop = scopeguard::guard((stop, walked), |(stop, walked)| {
-        stop.store(true, Ordering::Relaxed);
-        // It answers by ending, which closes the channel.
-        let _ = walked.recv_timeout(OWNERSHIP_STOP_TIMEOUT);
-    });
-    let changed = walk.await.context("change the ownership")??;
-    info!(logger, "changed the ownership of a volume";
-        "mount-path" => &storage.mount_point,
-        "entries" => changed.entries,
-        "changed" => changed.changed,
-        "seconds" => started.elapsed().as_secs(),
+            let result = change.run(&progress);
+            let entries = progress.entries.load(Ordering::Relaxed);
+            let changed = progress.changed.load(Ordering::Relaxed);
+            let seconds = started.elapsed().as_secs();
+            match &result {
+                Ok(()) => {
+                    ownership_done().insert(done_key);
+                    info!(logger, "changed the ownership of a volume"; "mount-path" => &path,
+                        "entries" => entries, "changed" => changed, "seconds" => seconds);
+                }
+                Err(e) => {
+                    warn!(logger, "the change of ownership of a volume ended"; "mount-path" => &path,
+                        "entries" => entries, "changed" => changed, "seconds" => seconds,
+                        "error" => format!("{e:#}"));
+                }
+            }
+            let _ = tell.send(Some(result.map_err(|e| format!("{e:#}"))));
+        });
+    }
+    ownership_jobs().insert(
+        path.clone(),
+        OwnershipJob {
+            progress: progress.clone(),
+            done,
+            held: false,
+        },
     );
-    Ok(())
+
+    // A request that is given up all the same, here, unmounts the volume as
+    // it is dropped: the change has to have stopped by then.
+    let given_up = scopeguard::guard(
+        (progress, walked, path.clone()),
+        |(progress, walked, path)| {
+            progress.stop.store(true, Ordering::Relaxed);
+            // It answers by ending, which closes the channel.
+            let _ = walked.recv_timeout(OWNERSHIP_STOP_TIMEOUT);
+            ownership_jobs().remove(&path);
+        },
+    );
+    let state = ownership_state(&path).await;
+    scopeguard::ScopeGuard::into_inner(given_up);
+
+    match state {
+        OwnershipState::Done(result) => {
+            ownership_jobs().remove(&path);
+            result.map_err(|e| anyhow!("change the ownership of {path}: {e}"))
+        }
+        OwnershipState::Pending(_) | OwnershipState::Unknown => Ok(()),
+    }
+}
+
+fn ownership_jobs() -> std::sync::MutexGuard<'static, HashMap<String, OwnershipJob>> {
+    OWNERSHIP_JOBS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn ownership_done() -> std::sync::MutexGuard<'static, HashSet<(String, u32, bool)>> {
+    OWNERSHIP_DONE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Waits for the change of ownership of the volume at `path`, as long as the
+/// request has patience.
+async fn ownership_state(path: &str) -> OwnershipState {
+    let (mut done, progress) = match ownership_jobs().get(path) {
+        Some(job) => (job.done.clone(), job.progress.clone()),
+        None => return OwnershipState::Unknown,
+    };
+    let result = async {
+        loop {
+            let so_far = done.borrow().clone();
+            if let Some(result) = so_far {
+                return result;
+            }
+            if done.changed().await.is_err() {
+                return Err("it ended without a result".to_string());
+            }
+        }
+    };
+    let patience = OWNERSHIP_PATIENCE
+        .try_with(|patience| *patience)
+        .ok()
+        .flatten();
+    match patience {
+        None => OwnershipState::Done(result.await),
+        Some(patience) => {
+            match tokio::time::timeout_at(tokio::time::Instant::from_std(patience), result).await {
+                Ok(result) => OwnershipState::Done(result),
+                Err(_) => OwnershipState::Pending(progress.entries.load(Ordering::Relaxed)),
+            }
+        }
+    }
+}
+
+/// What a container that has taken the storage at `path` does about the
+/// change of ownership of it.
+///
+/// Through: the container goes on, and the sandbox lets go of the storage if
+/// it held it. Not through: the sandbox holds the storage, which would be
+/// unmounted when the container that cannot be created is removed, and the
+/// error says that the container can be asked for again.
+async fn await_ownership(sandbox: &Arc<Mutex<Sandbox>>, path: &str, logger: &Logger) -> Result<()> {
+    match ownership_state(path).await {
+        OwnershipState::Unknown => Ok(()),
+        OwnershipState::Done(result) => {
+            let held = ownership_jobs().remove(path).is_some_and(|job| job.held);
+            if held {
+                if let Err(e) = sandbox.lock().await.remove_sandbox_storage(path).await {
+                    warn!(logger, "failed to let go of a storage"; "mount-point" => path, "error" => ?e);
+                }
+            }
+            result.map_err(|e| anyhow!("change the ownership of {path}: {e}"))
+        }
+        OwnershipState::Pending(entries) => {
+            let hold = ownership_jobs()
+                .get_mut(path)
+                .is_some_and(|job| !std::mem::replace(&mut job.held, true));
+            if hold {
+                sandbox.lock().await.add_sandbox_storage(path, false).await;
+            }
+            Err(anyhow!(
+                "{KATA_VOLUME_OWNERSHIP_PENDING}: the files of the volume at {path} are still \
+                 being given to the group of the pod, {entries} so far; the container can be \
+                 created when that is done"
+            ))
+        }
+    }
+}
+
+/// Stops the changes of ownership, and lets go of the storages the sandbox
+/// holds for them, which unmounts those no container has: what was changed is
+/// written to the volume before the sandbox is gone.
+pub async fn stop_ownership_changes(sandbox: &mut Sandbox, logger: &Logger) {
+    let jobs: Vec<(String, OwnershipJob)> = ownership_jobs().drain().collect();
+    for (path, mut job) in jobs {
+        job.progress.stop.store(true, Ordering::Relaxed);
+        let ended = async {
+            while job.done.borrow().is_none() {
+                if job.done.changed().await.is_err() {
+                    break;
+                }
+            }
+        };
+        if tokio::time::timeout(OWNERSHIP_STOP_TIMEOUT, ended)
+            .await
+            .is_err()
+        {
+            warn!(logger, "a change of ownership did not stop"; "mount-point" => &path);
+        }
+        if job.held {
+            if let Err(e) = sandbox.remove_sandbox_storage(&path).await {
+                warn!(logger, "failed to let go of a storage"; "mount-point" => &path, "error" => ?e);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -827,14 +1034,7 @@ pub fn recursive_ownership_change(
     gid: Option<Gid>,
     read_only: bool,
 ) -> Result<()> {
-    change_ownership_below(
-        path,
-        uid,
-        gid,
-        read_only,
-        &AtomicBool::new(false),
-        &mut OwnershipChanged::default(),
-    )
+    change_ownership_below(path, uid, gid, read_only, &OwnershipProgress::default())
 }
 
 /// The entries of a directory before the directory, so the one the volume is
@@ -845,14 +1045,13 @@ fn change_ownership_below(
     uid: Option<Uid>,
     gid: Option<Gid>,
     read_only: bool,
-    stop: &AtomicBool,
-    changed: &mut OwnershipChanged,
+    progress: &OwnershipProgress,
 ) -> Result<()> {
-    if stop.load(Ordering::Relaxed) {
+    if progress.stop.load(Ordering::Relaxed) {
         return Err(anyhow!(
             "the change of ownership was stopped at {} after {} entries",
             path.display(),
-            changed.entries
+            progress.entries.load(Ordering::Relaxed)
         ));
     }
 
@@ -868,12 +1067,12 @@ fn change_ownership_below(
     let mut mask = if read_only { RO_MASK } else { RW_MASK };
     if metadata.is_dir() {
         for entry in fs::read_dir(path)? {
-            change_ownership_below(entry?.path().as_path(), uid, gid, read_only, stop, changed)?;
+            change_ownership_below(entry?.path().as_path(), uid, gid, read_only, progress)?;
         }
         mask |= EXEC_MASK;
         mask |= MODE_SETGID;
     }
-    changed.entries += 1;
+    progress.entries.fetch_add(1, Ordering::Relaxed);
 
     // Most entries of a volume that was changed before are as wanted, and
     // cost no more than having been looked at: a volume with the policy
@@ -895,7 +1094,7 @@ fn change_ownership_below(
         fs::set_permissions(path, permission)?;
     }
     if !owned || !permitted {
-        changed.changed += 1;
+        progress.changed.fetch_add(1, Ordering::Relaxed);
     }
 
     Ok(())
@@ -914,6 +1113,15 @@ mod tests {
         skip_if_not_root, skip_loop_by_user, skip_loop_if_not_root, skip_loop_if_root, TestUserType,
     };
 
+    fn run_ownership_change(change: &OwnershipChange) -> (u64, u64) {
+        let progress = OwnershipProgress::default();
+        change.run(&progress).unwrap();
+        (
+            progress.entries.load(Ordering::Relaxed),
+            progress.changed.load(Ordering::Relaxed),
+        )
+    }
+
     #[test]
     fn test_ownership_change_leaves_what_is_right() {
         skip_if_not_root!();
@@ -930,20 +1138,17 @@ mod tests {
             read_only: false,
         };
 
-        let first = change.run(&AtomicBool::new(false)).unwrap();
-        assert_eq!((first.entries, first.changed), (3, 3));
+        assert_eq!(run_ownership_change(&change), (3, 3));
         assert_eq!(fs::metadata(&file).unwrap().gid(), 3000);
         assert_eq!(fs::metadata(&file).unwrap().mode() & 0o660, 0o660);
         assert_eq!(fs::metadata(&sub).unwrap().mode() & 0o2770, 0o2770);
         assert_eq!(fs::metadata(root.path()).unwrap().gid(), 3000);
 
-        let second = change.run(&AtomicBool::new(false)).unwrap();
-        assert_eq!((second.entries, second.changed), (3, 0));
+        assert_eq!(run_ownership_change(&change), (3, 0));
 
         // One file that is not as wanted is the only one changed.
         nix::unistd::chown(&file, None, Some(Gid::from_raw(0))).unwrap();
-        let third = change.run(&AtomicBool::new(false)).unwrap();
-        assert_eq!((third.entries, third.changed), (3, 1));
+        assert_eq!(run_ownership_change(&change), (3, 1));
         assert_eq!(fs::metadata(&file).unwrap().gid(), 3000);
     }
 
@@ -958,7 +1163,9 @@ mod tests {
             read_only: false,
         };
 
-        let error = change.run(&AtomicBool::new(true)).unwrap_err();
+        let progress = OwnershipProgress::default();
+        progress.stop.store(true, Ordering::Relaxed);
+        let error = change.run(&progress).unwrap_err();
         assert!(error.to_string().contains("was stopped"), "{:#}", error);
     }
 
@@ -983,6 +1190,102 @@ mod tests {
         set_ownership_stoppable(&logger, &storage).await.unwrap();
         assert_eq!(fs::metadata(&file).unwrap().gid(), 3000);
         assert_eq!(fs::metadata(root.path()).unwrap().mode() & 0o2770, 0o2770);
+        assert!(!ownership_jobs().contains_key(&storage.mount_point));
+
+        // Not again in this sandbox, for a file that came since either.
+        let late = root.path().join("late");
+        File::create(&late).unwrap();
+        set_ownership_stoppable(&logger, &storage).await.unwrap();
+        assert_eq!(fs::metadata(&late).unwrap().gid(), 0);
+    }
+
+    #[test]
+    fn test_ownership_patience() {
+        assert!(ownership_patience(0).is_none());
+        assert!(ownership_patience(-1).is_none());
+
+        let now = Instant::now();
+        let long = ownership_patience(30_000_000_000).unwrap() - now;
+        assert!(long > Duration::from_secs(24) && long <= Duration::from_secs(26));
+        let short = ownership_patience(4_000_000_000).unwrap() - now;
+        assert!(short > Duration::from_secs(2) && short <= Duration::from_secs(4));
+    }
+
+    #[tokio::test]
+    async fn test_await_ownership() {
+        let logger = slog::Logger::root(slog::Discard, o!());
+        let sandbox = Arc::new(Mutex::new(Sandbox::new(&logger).unwrap()));
+        let root = tempdir().unwrap();
+        let path = root.path().join("mount").display().to_string();
+
+        // No change is under way.
+        await_ownership(&sandbox, &path, &logger).await.unwrap();
+
+        // A change that is not through: the sandbox takes the storage, once.
+        sandbox.lock().await.add_sandbox_storage(&path, false).await;
+        let progress = Arc::new(OwnershipProgress::default());
+        progress.entries.store(7, Ordering::Relaxed);
+        let (tell, done) = tokio::sync::watch::channel(None);
+        ownership_jobs().insert(
+            path.clone(),
+            OwnershipJob {
+                progress,
+                done,
+                held: false,
+            },
+        );
+        let patience = Some(Instant::now());
+        for _ in 0..2 {
+            let error = OWNERSHIP_PATIENCE
+                .scope(patience, await_ownership(&sandbox, &path, &logger))
+                .await
+                .unwrap_err();
+            let error = error.to_string();
+            assert!(error.starts_with(KATA_VOLUME_OWNERSHIP_PENDING), "{error}");
+            assert!(error.contains("7 so far"), "{error}");
+            let count = sandbox.lock().await.storages[&path].ref_count().await;
+            assert_eq!(count, 2);
+        }
+
+        // Through: the sandbox lets go of it, and the container has it.
+        tell.send(Some(Ok(()))).unwrap();
+        OWNERSHIP_PATIENCE
+            .scope(patience, await_ownership(&sandbox, &path, &logger))
+            .await
+            .unwrap();
+        assert_eq!(sandbox.lock().await.storages[&path].ref_count().await, 1);
+        assert!(!ownership_jobs().contains_key(&path));
+    }
+
+    #[tokio::test]
+    async fn test_stop_ownership_changes() {
+        let logger = slog::Logger::root(slog::Discard, o!());
+        let mut sandbox = Sandbox::new(&logger).unwrap();
+        let root = tempdir().unwrap();
+        let path = root.path().join("mount").display().to_string();
+
+        sandbox.add_sandbox_storage(&path, false).await;
+        let progress = Arc::new(OwnershipProgress::default());
+        let (tell, done) = tokio::sync::watch::channel(None);
+        ownership_jobs().insert(
+            path.clone(),
+            OwnershipJob {
+                progress: progress.clone(),
+                done,
+                held: true,
+            },
+        );
+        let walk = tokio::task::spawn_blocking(move || {
+            while !progress.stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            tell.send(Some(Err("stopped".to_string()))).unwrap();
+        });
+
+        stop_ownership_changes(&mut sandbox, &logger).await;
+        walk.await.unwrap();
+        assert!(!sandbox.storages.contains_key(&path));
+        assert!(!ownership_jobs().contains_key(&path));
     }
 
     #[tokio::test]

@@ -47,6 +47,12 @@ pub const KATA_BLOCK_VOLUME_CREATE_FS: &str = "create_filesystem";
 /// grown to the size of its device afterwards.
 pub const KATA_BLOCK_VOLUME_CHECK_AND_GROW_FS: &str = "check_and_grow_filesystem";
 
+/// What the error of the agent begins with when a container cannot be created yet because the
+/// files of one of its volumes are still being given to their group. The volume stays mounted
+/// and the change goes on: the runtime leaves the volume's device where it is, and whoever asked
+/// asks again.
+pub const KATA_VOLUME_OWNERSHIP_PENDING: &str = "volume_ownership_pending";
+
 /// KATA_VOLUME_SUB_PATH is the storage driver option naming the directory or file inside a
 /// volume that is to be mounted, relative to the volume's root.
 pub const KATA_VOLUME_SUB_PATH: &str = "sub_path";

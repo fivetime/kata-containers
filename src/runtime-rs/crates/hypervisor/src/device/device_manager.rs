@@ -5,7 +5,7 @@
 //
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -145,6 +145,8 @@ pub struct DeviceManager {
     /// Block devices whose attach failed and that the hypervisor has not
     /// confirmed to be gone. Each keeps its index until then.
     failed_blocks: Vec<FailedBlock>,
+    /// The devices the sandbox keeps attached by itself: see hold_device().
+    held: HashSet<String>,
 }
 
 #[derive(Debug)]
@@ -167,7 +169,32 @@ impl DeviceManager {
             shared_info: SharedInfo::new().await,
             pcie_topology: PCIeTopology::new(topo_config),
             failed_blocks: Vec::new(),
+            held: HashSet::new(),
         })
+    }
+
+    /// Keeps a device attached when the container that has it is given up:
+    /// the guest goes on with its volume, and the next container finds it
+    /// there.
+    pub async fn hold_device(&mut self, device_id: &str) -> Result<()> {
+        if self.held.contains(device_id) {
+            return Ok(());
+        }
+        let device = self
+            .devices
+            .get(device_id)
+            .ok_or_else(|| anyhow!("device with specified ID hasn't been created. {device_id}"))?;
+        device.lock().await.increase_attach_count().await?;
+        self.held.insert(device_id.to_string());
+        Ok(())
+    }
+
+    /// Lets go of a device hold_device() has kept, when a container has it.
+    pub async fn release_held_device(&mut self, device_id: &str) -> Result<()> {
+        if !self.held.remove(device_id) {
+            return Ok(());
+        }
+        self.try_remove_device(device_id).await
     }
 
     pub fn get_pcie_topology(&self) -> Option<PCIeTopology> {

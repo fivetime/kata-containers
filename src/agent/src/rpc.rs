@@ -1129,7 +1129,14 @@ impl agent_ttrpc::AgentService for AgentService {
     ) -> ttrpc::Result<Empty> {
         trace_rpc_call!(ctx, "create_container", req);
         let policy_state = is_allowed_stateful(&req).await?;
-        self.do_create_container(req).await.map_ttrpc_err(same)?;
+        // A volume of many files is given to its group for longer than the
+        // runtime waits: the container is refused before that, and asked for
+        // again.
+        let patience = crate::storage::ownership_patience(ctx.timeout_nano);
+        crate::storage::OWNERSHIP_PATIENCE
+            .scope(patience, self.do_create_container(req))
+            .await
+            .map_ttrpc_err(same)?;
         policy_state.commit().await?;
         Ok(Empty::new())
     }
@@ -1802,6 +1809,7 @@ impl agent_ttrpc::AgentService for AgentService {
         let mut sandbox = self.sandbox.lock().await;
         // destroy all containers, clean up, notify agent to exit etc.
         let destroyed = sandbox.destroy().await;
+        crate::storage::stop_ownership_changes(&mut sandbox, &sl()).await;
         if let Some(network) = sandbox.storage_network.as_mut() {
             unmount_exports(&sl(), network).await;
         }
