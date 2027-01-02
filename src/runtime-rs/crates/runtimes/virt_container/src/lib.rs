@@ -20,6 +20,7 @@ pub mod factory;
 pub mod health_check;
 mod live_migration;
 pub mod oom;
+mod port_forward;
 pub mod sandbox;
 pub mod sandbox_persist;
 pub mod vmm_process;

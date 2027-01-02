@@ -55,6 +55,7 @@ mod nova_config_drive;
 mod nova_disks;
 mod passfd_io;
 mod pci;
+mod port_forward;
 pub mod random;
 mod sandbox;
 mod signal;
@@ -278,6 +279,12 @@ async fn real_main(init_mode: bool) -> std::result::Result<(), Box<dyn std::erro
     let passfd_listener_port = config.passfd_listener_port as u32;
     if passfd_listener_port != 0 {
         passfd_io::start_listen(passfd_listener_port).await?;
+    }
+
+    // Start the listener of port forwarding
+    let port_forward_vport = config.port_forward_vport as u32;
+    if port_forward_vport != 0 {
+        port_forward::start_listen(port_forward_vport).await?;
     }
 
     // Start the sandbox and wait for its ttRPC server to end

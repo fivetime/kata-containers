@@ -20,6 +20,7 @@ const TRACE_MODE_OPTION: &str = "agent.trace";
 const LOG_LEVEL_OPTION: &str = "agent.log";
 const SERVER_ADDR_OPTION: &str = "agent.server_addr";
 const PASSFD_LISTENER_PORT: &str = "agent.passfd_listener_port";
+const PORT_FORWARD_VPORT_OPTION: &str = "agent.port_forward_vport";
 const HOTPLUG_TIMOUT_OPTION: &str = "agent.hotplug_timeout";
 const CDH_API_TIMOUT_OPTION: &str = "agent.cdh_api_timeout";
 const CDH_IMAGE_PULL_TIMEOUT_OPTION: &str = "agent.image_pull_timeout";
@@ -138,6 +139,7 @@ pub struct AgentConfig {
     pub container_pipe_size: i32,
     pub server_addr: String,
     pub passfd_listener_port: i32,
+    pub port_forward_vport: i32,
     pub cgroup_no_v1: String,
     pub unified_cgroup_hierarchy: bool,
     pub tracing: bool,
@@ -172,6 +174,7 @@ pub struct AgentConfigBuilder {
     pub container_pipe_size: Option<i32>,
     pub server_addr: Option<String>,
     pub passfd_listener_port: Option<i32>,
+    pub port_forward_vport: Option<i32>,
     pub unified_cgroup_hierarchy: Option<bool>,
     pub tracing: Option<bool>,
     pub https_proxy: Option<String>,
@@ -267,6 +270,7 @@ impl Default for AgentConfig {
             container_pipe_size: DEFAULT_CONTAINER_PIPE_SIZE,
             server_addr: format!("{VSOCK_ADDR}:{DEFAULT_AGENT_VSOCK_PORT}"),
             passfd_listener_port: 0,
+            port_forward_vport: 0,
             cgroup_no_v1: String::from(""),
             unified_cgroup_hierarchy: false,
             tracing: false,
@@ -309,6 +313,7 @@ impl FromStr for AgentConfig {
         config_override!(agent_config_builder, agent_config, container_pipe_size);
         config_override!(agent_config_builder, agent_config, server_addr);
         config_override!(agent_config_builder, agent_config, passfd_listener_port);
+        config_override!(agent_config_builder, agent_config, port_forward_vport);
         config_override!(agent_config_builder, agent_config, unified_cgroup_hierarchy);
         config_override!(agent_config_builder, agent_config, tracing);
         config_override!(agent_config_builder, agent_config, https_proxy);
@@ -520,6 +525,13 @@ impl AgentConfig {
                 param,
                 PASSFD_LISTENER_PORT,
                 config.passfd_listener_port,
+                get_number_value,
+                |port: &i32| *port > 0
+            );
+            parse_cmdline_param!(
+                param,
+                PORT_FORWARD_VPORT_OPTION,
+                config.port_forward_vport,
                 get_number_value,
                 |port: &i32| *port > 0
             );

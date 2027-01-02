@@ -1917,6 +1917,9 @@ impl Sandbox for VirtSandbox {
             .start(&address)
             .await
             .context(format!("connect to address {:?}", address))?;
+        let port_forward_port = self.agent.agent_config().await.port_forward_port;
+        crate::port_forward::publish(&self.sid, &address, port_forward_port)
+            .context("publish the endpoint of port forwarding")?;
         self.set_agent_policy().await.context("set agent policy")?;
         // Nothing in the guest keeps its clock across the migration.
         let now = std::time::SystemTime::now()
@@ -2132,6 +2135,9 @@ impl Sandbox for VirtSandbox {
             .start(&address)
             .await
             .context(format!("connect to address {:?}", address))?;
+        let port_forward_port = self.agent.agent_config().await.port_forward_port;
+        crate::port_forward::publish(&self.sid, &address, port_forward_port)
+            .context("publish the endpoint of port forwarding")?;
         let hypervisor_config = self.hypervisor.hypervisor_config().await;
         Self::reseed_rng(self.agent.as_ref(), &hypervisor_config).await?;
         Self::sync_time(self.agent.as_ref(), &hypervisor_config).await?;

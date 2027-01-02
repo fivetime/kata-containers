@@ -111,6 +111,11 @@ pub struct Agent {
     #[serde(default = "default_passfd_listener_port")]
     pub passfd_listener_port: u32,
 
+    /// The vsock port on which the agent forwards ports of the pod. With 0,
+    /// the default, it forwards none.
+    #[serde(default)]
+    pub port_forward_port: u32,
+
     /// Agent connection dialing timeout value in millisecond
     #[serde(default = "default_dial_timeout")]
     pub dial_timeout_ms: u32,
@@ -190,6 +195,7 @@ impl std::default::Default for Agent {
             server_port: DEFAULT_AGENT_VSOCK_PORT,
             log_port: DEFAULT_AGENT_LOG_PORT,
             passfd_listener_port: DEFAULT_PASSFD_LISTENER_PORT,
+            port_forward_port: 0,
             dial_timeout_ms: DEFAULT_AGENT_DIAL_TIMEOUT_MS,
             reconnect_timeout_ms: default_reconnect_timeout(),
             cdh_api_timeout_ms: default_cdh_api_timeout_ms(),
