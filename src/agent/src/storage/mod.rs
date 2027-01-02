@@ -95,7 +95,10 @@ tokio::task_local! {
 
 /// The patience of a request the runtime waits `timeout_nano` for.
 pub fn ownership_patience(timeout_nano: i64) -> Option<Instant> {
-    let timeout = Duration::from_nanos(u64::try_from(timeout_nano).ok().filter(|t| *t > 0)?);
+    if timeout_nano <= 0 {
+        return None;
+    }
+    let timeout = Duration::from_nanos(timeout_nano as u64);
     Some(Instant::now() + timeout - OWNERSHIP_PATIENCE_MARGIN.min(timeout / 4))
 }
 
