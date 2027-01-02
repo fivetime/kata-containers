@@ -36,6 +36,33 @@ for lib in "$tlshd"/lib/*; do
 done
 chroot "$work/root" /usr/sbin/tlshd --version
 
+# How many tasks a container may have is for its memory to say, as on a node
+# without a virtual machine, and not for the guest. Three things stood in the
+# way, each a share of the number of tasks the kernel allows, which it sets by
+# the memory of the guest (4526 in a guest of 608 MiB):
+# - systemd gives a unit 15% of it, and a container whose cgroup systemd keeps
+#   (a cgroup path of the form slice:prefix:name) is such a unit: 678 tasks;
+# - a user's processes are limited to half of it, from init through the agent
+#   down to every container: a program that wants 4096 (Elasticsearch) refused
+#   to start;
+# - the number itself. What the kernel is told here is its number of process
+#   IDs, above what it works out for a guest of less than 512 GiB.
+# A container that makes tasks without end now runs its guest out of memory,
+# and the guest may go down with all the containers of the pod.
+test -f "$work/root/usr/lib/systemd/system/kata-agent.service"
+test -d "$work/root/etc/sysctl.d"
+install -d -m 0755 "$work/root/etc/systemd/system.conf.d" \
+	"$work/root/etc/systemd/system/kata-agent.service.d"
+printf '[Manager]\nDefaultTasksMax=infinity\n' >"$work/root/etc/systemd/system.conf.d/50-kata-tasks.conf"
+printf '[Service]\nLimitNPROC=infinity\nTasksMax=infinity\n' >"$work/root/etc/systemd/system/kata-agent.service.d/50-kata-tasks.conf"
+printf 'kernel.threads-max = 4194304\n' >"$work/root/etc/sysctl.d/50-kata-tasks.conf"
+chmod 0644 "$work/root/etc/systemd/system.conf.d/50-kata-tasks.conf" \
+	"$work/root/etc/systemd/system/kata-agent.service.d/50-kata-tasks.conf" \
+	"$work/root/etc/sysctl.d/50-kata-tasks.conf"
+grep -qx 'DefaultTasksMax=infinity' "$work/root/etc/systemd/system.conf.d/50-kata-tasks.conf"
+grep -qx 'LimitNPROC=infinity' "$work/root/etc/systemd/system/kata-agent.service.d/50-kata-tasks.conf"
+grep -qx 'kernel.threads-max = 4194304' "$work/root/etc/sysctl.d/50-kata-tasks.conf"
+
 mkfs.erofs -zlz4hc -Enoinline_data "$work/new" "$work/root" >/dev/null
 mb=$((($(stat -c %s "$work/new") + 1048575) / 1048576))
 dd if="$image" of="$new" bs=512 count=$start status=none
