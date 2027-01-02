@@ -820,7 +820,7 @@ pub async fn set_ownership_stoppable(logger: &Logger, storage: &Storage) -> Resu
     Ok(())
 }
 
-#[instrument]
+#[cfg(test)]
 pub fn recursive_ownership_change(
     path: &Path,
     uid: Option<Uid>,
@@ -1031,7 +1031,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(
             sandbox.lock().await.container_mounts["container"],
-            [path.clone()]
+            std::slice::from_ref(&path)
         );
 
         assert!(sandbox
