@@ -34,7 +34,7 @@ use crate::device::nvdimm_device_handler::wait_for_pmem_device;
 use crate::device::scsi_device_handler::get_scsi_device_name;
 use crate::storage::{
     common_storage_handler, grow_to_device, mount_rollback_guard, mount_storage, new_device,
-    set_ownership, StorageContext, StorageHandler,
+    set_ownership_stoppable, StorageContext, StorageHandler,
 };
 use slog::Logger;
 #[cfg(target_arch = "s390x")]
@@ -88,7 +88,7 @@ async fn handle_block_storage(
             Some(storage.mount_point.clone()),
             nix::mount::MsFlags::empty(),
         );
-        set_ownership(logger, storage)?;
+        set_ownership_stoppable(logger, storage).await?;
         let device = new_device(storage.mount_point.clone())?;
         scopeguard::ScopeGuard::into_inner(mount);
         Ok(device)
@@ -105,8 +105,10 @@ async fn handle_block_storage(
             mount_and_grow(logger, storage).await?;
             return new_device(storage.mount_point.clone());
         }
-        let path = common_storage_handler(logger, storage)?;
-        new_device(path)
+        let mount = mount_storage(logger, storage)?;
+        set_ownership_stoppable(logger, storage).await?;
+        scopeguard::ScopeGuard::into_inner(mount);
+        new_device(storage.mount_point.clone())
     }
 }
 
@@ -145,7 +147,7 @@ async fn mount_and_grow(logger: &Logger, storage: &Storage) -> Result<()> {
     // attempt could not check a filesystem that is in use.
     let mount = mount_storage(logger, storage)?;
     grow_to_device(Path::new(&storage.mount_point), Path::new(&storage.source)).await?;
-    set_ownership(logger, storage)?;
+    set_ownership_stoppable(logger, storage).await?;
     scopeguard::ScopeGuard::into_inner(mount);
     Ok(())
 }

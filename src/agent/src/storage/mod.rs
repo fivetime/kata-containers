@@ -9,7 +9,9 @@ use std::fs;
 use std::os::fd::AsFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
 use kata_sys_util::mount::{
@@ -59,6 +61,9 @@ const RW_MASK: u32 = 0o660;
 const RO_MASK: u32 = 0o440;
 const EXEC_MASK: u32 = 0o110;
 const MODE_SETGID: u32 = 0o2000;
+/// How long a request that is given up waits for its change of ownership to
+/// stop. The change looks at the flag before every file.
+const OWNERSHIP_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 
 lazy_static! {
     static ref STORAGE_MOUNT_LOCKS: std::sync::Mutex<HashMap<PathBuf, Weak<Mutex<()>>>> =
@@ -355,7 +360,7 @@ pub async fn add_storages(
         // Standard storage handling
         let path = storage.mount_point.clone();
         // Wait before reserving storage so cancellation cannot leave a placeholder.
-        let _setup_lock = lock_storage_target(&path).await?;
+        let setup_lock = lock_storage_target(&path).await?;
         let state = sandbox
             .lock()
             .await
@@ -364,12 +369,25 @@ pub async fn add_storages(
         if state.ref_count().await > 1 {
             if let Some(p) = state.path() {
                 if !p.is_empty() {
+                    note_container_mount(sandbox, &cid, p).await;
                     mount_list.push(p.to_string());
                 }
             }
             // The device already exists.
             continue;
         }
+
+        // The runtime gives a request up after a while, and the server drops
+        // this future then, wherever it waits: a volume of many files takes
+        // longer than that to be given its group. What the handler has mounted
+        // it unmounts itself; the reservation is released here, before anybody
+        // else is let at this mount point, who would take it for a device.
+        let reserved = scopeguard::guard(
+            (sandbox.clone(), path.clone(), logger.clone(), setup_lock),
+            |(sandbox, path, logger, setup_lock)| {
+                release_reserved_storage(sandbox, path, logger, setup_lock)
+            },
+        );
 
         // Create device using handler
         let device = if let Some(handler) = STORAGE_HANDLERS.handler(&storage.driver) {
@@ -388,12 +406,14 @@ pub async fn add_storages(
                 storage.driver
             ))
         };
+        let (_, _, _, _setup_lock) = scopeguard::ScopeGuard::into_inner(reserved);
 
         match device {
             Ok(device) => {
                 update_storage_device(sandbox, &path, device.clone(), &logger).await?;
                 if let Some(p) = device.path() {
                     if !p.is_empty() {
+                        note_container_mount(sandbox, &cid, p).await;
                         mount_list.push(p.to_string());
                     }
                 }
@@ -409,6 +429,44 @@ pub async fn add_storages(
     }
 
     Ok(mount_list)
+}
+
+/// Records a storage as one of its container's as soon as the container holds
+/// it. A request that is given up later returns no list of them, and removing
+/// the container would leave them mounted: the runtime takes a volume's disk
+/// away then, and the next container found the mount of a disk that is gone.
+async fn note_container_mount(sandbox: &Arc<Mutex<Sandbox>>, cid: &Option<String>, path: &str) {
+    if let Some(cid) = cid {
+        sandbox
+            .lock()
+            .await
+            .container_mounts
+            .entry(cid.clone())
+            .or_default()
+            .push(path.to_string());
+    }
+}
+
+/// Removes the placeholder of a storage whose creation was given up. Called
+/// where nothing can be waited for, so a task does it, and keeps the lock of
+/// the mount point until it is done.
+fn release_reserved_storage(
+    sandbox: Arc<Mutex<Sandbox>>,
+    path: String,
+    logger: Logger,
+    setup_lock: OwnedMutexGuard<()>,
+) {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    runtime.spawn(async move {
+        let _setup_lock = setup_lock;
+        warn!(logger, "the creation of a storage was given up"; "mount-point" => &path);
+        if let Err(e) = sandbox.lock().await.remove_sandbox_storage(&path).await {
+            warn!(logger, "failed to remove the placeholder of a storage";
+                "mount-point" => &path, "error" => ?e);
+        }
+    });
 }
 
 pub(crate) fn new_device(path: String) -> Result<Arc<dyn StorageDevice>> {
@@ -636,13 +694,42 @@ pub(crate) fn parse_options(option_list: &[String]) -> HashMap<String, String> {
     options
 }
 
-#[instrument]
-pub fn set_ownership(logger: &Logger, storage: &Storage) -> Result<()> {
-    let logger = logger.new(o!("subsystem" => "mount", "fn" => "set_ownership"));
+/// The files a storage wants to be given to a group, below a directory.
+#[derive(Debug)]
+struct OwnershipChange {
+    path: PathBuf,
+    uid: Option<Uid>,
+    gid: Option<Gid>,
+    read_only: bool,
+}
 
+/// What a change of ownership has looked at, and what it had to change.
+#[derive(Debug, Default)]
+struct OwnershipChanged {
+    entries: u64,
+    changed: u64,
+}
+
+impl OwnershipChange {
+    fn run(&self, stop: &AtomicBool) -> Result<OwnershipChanged> {
+        let mut changed = OwnershipChanged::default();
+        change_ownership_below(
+            &self.path,
+            self.uid,
+            self.gid,
+            self.read_only,
+            stop,
+            &mut changed,
+        )?;
+        Ok(changed)
+    }
+}
+
+/// The change of ownership a storage asks for, if it asks for one.
+fn ownership_change(logger: &Logger, storage: &Storage) -> Result<Option<OwnershipChange>> {
     // If fsGroup is not set, skip performing ownership change
     if storage.fs_group.is_none() {
-        return Ok(());
+        return Ok(None);
     }
 
     let fs_group = storage.fs_group();
@@ -671,7 +758,7 @@ pub fn set_ownership(logger: &Logger, storage: &Storage) -> Result<()> {
                 "mount-path" => mount_path.to_str(),
                 "fs-group" => fs_group.group_id.to_string(),
             );
-            return Ok(());
+            return Ok(None);
         }
     }
 
@@ -679,12 +766,58 @@ pub fn set_ownership(logger: &Logger, storage: &Storage) -> Result<()> {
         "mount-path" => mount_path.to_str(),
         "fs-group" => fs_group.group_id.to_string(),
     );
-    recursive_ownership_change(
-        mount_path,
-        None,
-        Some(Gid::from_raw(fs_group.group_id)),
+    Ok(Some(OwnershipChange {
+        path: mount_path.to_path_buf(),
+        uid: None,
+        gid: Some(Gid::from_raw(fs_group.group_id)),
         read_only,
-    )
+    }))
+}
+
+#[instrument]
+pub fn set_ownership(logger: &Logger, storage: &Storage) -> Result<()> {
+    let logger = logger.new(o!("subsystem" => "mount", "fn" => "set_ownership"));
+
+    if let Some(change) = ownership_change(&logger, storage)? {
+        change.run(&AtomicBool::new(false))?;
+    }
+    Ok(())
+}
+
+/// set_ownership() for a volume that may have millions of files. The change
+/// runs on a thread of its own: on a worker it kept an agent with one CPU
+/// from answering anything, the removal of the container that waits for it
+/// too. It stops when the request is given up, before the caller unmounts the
+/// volume: nothing else would stop it, and the volume would stay in use.
+pub async fn set_ownership_stoppable(logger: &Logger, storage: &Storage) -> Result<()> {
+    let logger = logger.new(o!("subsystem" => "mount", "fn" => "set_ownership"));
+
+    let Some(change) = ownership_change(&logger, storage)? else {
+        return Ok(());
+    };
+    let started = Instant::now();
+    let stop = Arc::new(AtomicBool::new(false));
+    let (walking, walked) = std::sync::mpsc::channel::<()>();
+    let walk = {
+        let stop = stop.clone();
+        tokio::task::spawn_blocking(move || {
+            let _walking = walking;
+            change.run(&stop)
+        })
+    };
+    let _stop = scopeguard::guard((stop, walked), |(stop, walked)| {
+        stop.store(true, Ordering::Relaxed);
+        // It answers by ending, which closes the channel.
+        let _ = walked.recv_timeout(OWNERSHIP_STOP_TIMEOUT);
+    });
+    let changed = walk.await.context("change the ownership")??;
+    info!(logger, "changed the ownership of a volume";
+        "mount-path" => &storage.mount_point,
+        "entries" => changed.entries,
+        "changed" => changed.changed,
+        "seconds" => started.elapsed().as_secs(),
+    );
+    Ok(())
 }
 
 #[instrument]
@@ -694,31 +827,75 @@ pub fn recursive_ownership_change(
     gid: Option<Gid>,
     read_only: bool,
 ) -> Result<()> {
+    change_ownership_below(
+        path,
+        uid,
+        gid,
+        read_only,
+        &AtomicBool::new(false),
+        &mut OwnershipChanged::default(),
+    )
+}
+
+/// The entries of a directory before the directory, so the one the volume is
+/// mounted at comes last: a change that did not end is seen there, and done
+/// again.
+fn change_ownership_below(
+    path: &Path,
+    uid: Option<Uid>,
+    gid: Option<Gid>,
+    read_only: bool,
+    stop: &AtomicBool,
+    changed: &mut OwnershipChanged,
+) -> Result<()> {
+    if stop.load(Ordering::Relaxed) {
+        return Err(anyhow!(
+            "the change of ownership was stopped at {} after {} entries",
+            path.display(),
+            changed.entries
+        ));
+    }
+
     // We do not want to change the permission of the underlying file
     // using symlink. Hence we skip symlinks from recursive ownership
-    // and permission changes. Asked before anything else: is_dir() follows
-    // the link, and one that leads to a directory above it has no end.
-    if path.is_symlink() {
+    // and permission changes. Asked before anything else: what a link leads
+    // to may be a directory above it, which has no end.
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() {
         return Ok(());
     }
 
     let mut mask = if read_only { RO_MASK } else { RW_MASK };
-    if path.is_dir() {
+    if metadata.is_dir() {
         for entry in fs::read_dir(path)? {
-            recursive_ownership_change(entry?.path().as_path(), uid, gid, read_only)?;
+            change_ownership_below(entry?.path().as_path(), uid, gid, read_only, stop, changed)?;
         }
         mask |= EXEC_MASK;
         mask |= MODE_SETGID;
     }
+    changed.entries += 1;
 
-    nix::unistd::chown(path, uid, gid)?;
+    // Most entries of a volume that was changed before are as wanted, and
+    // cost no more than having been looked at: a volume with the policy
+    // Always is gone through for every pod. Changing an owner to what it is
+    // writes the inode all the same.
+    let owned = uid.is_none_or(|uid| uid.as_raw() == metadata.uid())
+        && gid.is_none_or(|gid| gid.as_raw() == metadata.gid());
+    let mut mode = metadata.mode();
+    if !owned {
+        nix::unistd::chown(path, uid, gid)?;
+        // It may have taken set-user-ID and set-group-ID away.
+        mode = path.metadata()?.mode();
+    }
 
-    if gid.is_some() {
-        let metadata = path.metadata()?;
+    let permitted = gid.is_none() || mode & mask == mask;
+    if !permitted {
         let mut permission = metadata.permissions();
-        let target_mode = metadata.mode() | mask;
-        permission.set_mode(target_mode);
+        permission.set_mode(mode | mask);
         fs::set_permissions(path, permission)?;
+    }
+    if !owned || !permitted {
+        changed.changed += 1;
     }
 
     Ok(())
@@ -736,6 +913,135 @@ mod tests {
     use test_utils::{
         skip_if_not_root, skip_loop_by_user, skip_loop_if_not_root, skip_loop_if_root, TestUserType,
     };
+
+    #[test]
+    fn test_ownership_change_leaves_what_is_right() {
+        skip_if_not_root!();
+
+        let root = tempdir().unwrap();
+        let sub = root.path().join("sub");
+        fs::create_dir(&sub).unwrap();
+        let file = sub.join("file");
+        File::create(&file).unwrap();
+        let change = OwnershipChange {
+            path: root.path().to_path_buf(),
+            uid: None,
+            gid: Some(Gid::from_raw(3000)),
+            read_only: false,
+        };
+
+        let first = change.run(&AtomicBool::new(false)).unwrap();
+        assert_eq!((first.entries, first.changed), (3, 3));
+        assert_eq!(fs::metadata(&file).unwrap().gid(), 3000);
+        assert_eq!(fs::metadata(&file).unwrap().mode() & 0o660, 0o660);
+        assert_eq!(fs::metadata(&sub).unwrap().mode() & 0o2770, 0o2770);
+        assert_eq!(fs::metadata(root.path()).unwrap().gid(), 3000);
+
+        let second = change.run(&AtomicBool::new(false)).unwrap();
+        assert_eq!((second.entries, second.changed), (3, 0));
+
+        // One file that is not as wanted is the only one changed.
+        nix::unistd::chown(&file, None, Some(Gid::from_raw(0))).unwrap();
+        let third = change.run(&AtomicBool::new(false)).unwrap();
+        assert_eq!((third.entries, third.changed), (3, 1));
+        assert_eq!(fs::metadata(&file).unwrap().gid(), 3000);
+    }
+
+    #[test]
+    fn test_ownership_change_stops() {
+        let root = tempdir().unwrap();
+        File::create(root.path().join("file")).unwrap();
+        let change = OwnershipChange {
+            path: root.path().to_path_buf(),
+            uid: None,
+            gid: None,
+            read_only: false,
+        };
+
+        let error = change.run(&AtomicBool::new(true)).unwrap_err();
+        assert!(error.to_string().contains("was stopped"), "{:#}", error);
+    }
+
+    #[tokio::test]
+    async fn test_set_ownership_stoppable() {
+        skip_if_not_root!();
+
+        let logger = slog::Logger::root(slog::Discard, o!());
+        let root = tempdir().unwrap();
+        let file = root.path().join("file");
+        File::create(&file).unwrap();
+        let storage = Storage {
+            mount_point: root.path().display().to_string(),
+            fs_group: Some(FSGroup {
+                group_id: 3000,
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        };
+
+        set_ownership_stoppable(&logger, &storage).await.unwrap();
+        assert_eq!(fs::metadata(&file).unwrap().gid(), 3000);
+        assert_eq!(fs::metadata(root.path()).unwrap().mode() & 0o2770, 0o2770);
+    }
+
+    #[tokio::test]
+    async fn test_release_reserved_storage() {
+        let logger = slog::Logger::root(slog::Discard, o!());
+        let sandbox = Arc::new(Mutex::new(Sandbox::new(&logger).unwrap()));
+        let root = tempdir().unwrap();
+        let path = root.path().join("mount").display().to_string();
+
+        let setup_lock = lock_storage_target(&path).await.unwrap();
+        sandbox.lock().await.add_sandbox_storage(&path, true).await;
+        release_reserved_storage(sandbox.clone(), path.clone(), logger.clone(), setup_lock);
+
+        // The lock is free again when the placeholder is gone.
+        let _setup_lock = lock_storage_target(&path).await.unwrap();
+        assert!(!sandbox.lock().await.storages.contains_key(&path));
+    }
+
+    #[tokio::test]
+    async fn test_add_storages_notes_container_mounts() {
+        skip_if_not_root!();
+
+        let logger = slog::Logger::root(slog::Discard, o!());
+        let sandbox = Arc::new(Mutex::new(Sandbox::new(&logger).unwrap()));
+        let root = tempdir().unwrap();
+        let path = root.path().join("mount").display().to_string();
+        let storages = vec![
+            Storage {
+                driver: kata_types::device::DRIVER_VIRTIOFS_TYPE.to_string(),
+                source: "tmpfs".to_string(),
+                fstype: "tmpfs".to_string(),
+                mount_point: path.clone(),
+                ..Default::default()
+            },
+            Storage {
+                driver: "missing-handler".to_string(),
+                mount_point: root.path().join("other").display().to_string(),
+                ..Default::default()
+            },
+        ];
+
+        // The second storage fails, and the first is the container's already.
+        let cid = Some("container".to_string());
+        add_storages(logger.clone(), storages, &sandbox, cid, false)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            sandbox.lock().await.container_mounts["container"],
+            [path.clone()]
+        );
+
+        assert!(sandbox
+            .lock()
+            .await
+            .remove_sandbox_storage(&path)
+            .await
+            .unwrap());
+        assert!(!matches!(is_mounted(&path), Ok(true)));
+    }
 
     #[tokio::test]
     async fn test_failed_shared_storage_retry() {
