@@ -1244,8 +1244,8 @@ mod tests {
                 .await
                 .unwrap_err();
             let error = error.to_string();
-            assert!(error.starts_with(KATA_VOLUME_OWNERSHIP_PENDING), "{error}");
-            assert!(error.contains("7 so far"), "{error}");
+            assert!(error.starts_with(KATA_VOLUME_OWNERSHIP_PENDING), "{}", error);
+            assert!(error.contains("7 so far"), "{}", error);
             let count = sandbox.lock().await.storages[&path].ref_count().await;
             assert_eq!(count, 2);
         }
