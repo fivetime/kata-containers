@@ -61,6 +61,8 @@ pub const CONTAINER_PIPE_SIZE_OPTION: &str = "agent.container_pipe_size";
 pub const LAUNCH_PROCESS_TIMEOUT_OPTION: &str = "agent.launch_process_timeout";
 /// Option of setting the fd passthrough io listener port
 pub const PASSFD_LISTENER_PORT: &str = "agent.passfd_listener_port";
+/// Option of the vsock port the agent forwards ports of the pod on
+pub const PORT_FORWARD_VPORT_OPTION: &str = "agent.port_forward_vport";
 /// Option enabling translation of VISIBLE_CDI_DEVICES into CDI GPU requests
 pub const VISIBLE_CDI_DEVICES_OPTION: &str = "agent.visible_cdi_devices";
 
@@ -250,6 +252,12 @@ impl TomlConfig {
             }
             if cfg.visible_cdi_devices {
                 kv.insert(VISIBLE_CDI_DEVICES_OPTION.to_string(), "true".to_string());
+            }
+            if cfg.port_forward_port > 0 {
+                kv.insert(
+                    PORT_FORWARD_VPORT_OPTION.to_string(),
+                    cfg.port_forward_port.to_string(),
+                );
             }
             if cfg.mem_agent.enable {
                 kv.insert("psi".to_string(), "1".to_string());
@@ -506,6 +514,7 @@ mod tests {
             debug_console_enabled: true,
             launch_process_timeout: 60,
             visible_cdi_devices: true,
+            port_forward_port: 1028,
             ..Default::default()
         };
         let agent_name = "test_agent";
@@ -520,5 +529,6 @@ mod tests {
         assert_eq!(kv.get("agent.debug_console_vport").unwrap(), "1026"); // 1026 is the default port
         assert_eq!(kv.get("agent.launch_process_timeout").unwrap(), "60");
         assert_eq!(kv.get("agent.visible_cdi_devices").unwrap(), "true");
+        assert_eq!(kv.get("agent.port_forward_vport").unwrap(), "1028");
     }
 }
