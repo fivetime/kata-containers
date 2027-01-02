@@ -747,11 +747,26 @@ struct OwnershipProgress {
     stop: AtomicBool,
 }
 
+/// How a change of ownership ended: what went wrong, and the error of the
+/// system if it was one, which those who wait are given again as it was.
+type OwnershipResult = std::result::Result<(), (String, Option<nix::errno::Errno>)>;
+
+fn ownership_error(
+    path: &str,
+    (message, errno): (String, Option<nix::errno::Errno>),
+) -> anyhow::Error {
+    let message = format!("change the ownership of {}: {}", path, message);
+    match errno {
+        Some(errno) => anyhow::Error::new(errno).context(message),
+        None => anyhow!(message),
+    }
+}
+
 /// A change of ownership that runs on a thread of its own.
 struct OwnershipJob {
     progress: Arc<OwnershipProgress>,
     /// Its result, when it has ended.
-    done: tokio::sync::watch::Receiver<Option<std::result::Result<(), String>>>,
+    done: tokio::sync::watch::Receiver<Option<OwnershipResult>>,
     /// Whether the sandbox holds the storage for it, when no container does.
     held: bool,
 }
@@ -763,7 +778,7 @@ enum OwnershipState {
     Unknown,
     /// Not through when the patience of the request was, after so many entries.
     Pending(u64),
-    Done(std::result::Result<(), String>),
+    Done(OwnershipResult),
 }
 
 impl OwnershipChange {
@@ -887,7 +902,12 @@ pub async fn set_ownership_stoppable(logger: &Logger, storage: &Storage) -> Resu
                         "error" => format!("{e:#}"));
                 }
             }
-            let _ = tell.send(Some(result.map_err(|e| format!("{e:#}"))));
+            let _ = tell.send(Some(result.map_err(|e| {
+                (
+                    format!("{:#}", e),
+                    e.downcast_ref::<nix::errno::Errno>().copied(),
+                )
+            })));
         });
     }
     ownership_jobs().insert(
@@ -916,7 +936,7 @@ pub async fn set_ownership_stoppable(logger: &Logger, storage: &Storage) -> Resu
     match state {
         OwnershipState::Done(result) => {
             ownership_jobs().remove(&path);
-            result.map_err(|e| anyhow!("change the ownership of {path}: {e}"))
+            result.map_err(|e| ownership_error(&path, e))
         }
         OwnershipState::Pending(_) | OwnershipState::Unknown => Ok(()),
     }
@@ -948,7 +968,7 @@ async fn ownership_state(path: &str) -> OwnershipState {
                 return result;
             }
             if done.changed().await.is_err() {
-                return Err("it ended without a result".to_string());
+                return Err(("it ended without a result".to_string(), None));
             }
         }
     };
@@ -984,7 +1004,7 @@ async fn await_ownership(sandbox: &Arc<Mutex<Sandbox>>, path: &str, logger: &Log
                     warn!(logger, "failed to let go of a storage"; "mount-point" => path, "error" => ?e);
                 }
             }
-            result.map_err(|e| anyhow!("change the ownership of {path}: {e}"))
+            result.map_err(|e| ownership_error(path, e))
         }
         OwnershipState::Pending(entries) => {
             let hold = ownership_jobs()
@@ -1195,11 +1215,11 @@ mod tests {
         assert_eq!(fs::metadata(root.path()).unwrap().mode() & 0o2770, 0o2770);
         assert!(!ownership_jobs().contains_key(&storage.mount_point));
 
-        // Not again in this sandbox, for a file that came since either.
-        let late = root.path().join("late");
-        File::create(&late).unwrap();
+        // Not again in this sandbox: a file that is not as wanted since is
+        // left as it is.
+        nix::unistd::chown(&file, None, Some(Gid::from_raw(0))).unwrap();
         set_ownership_stoppable(&logger, &storage).await.unwrap();
-        assert_eq!(fs::metadata(&late).unwrap().gid(), 0);
+        assert_eq!(fs::metadata(&file).unwrap().gid(), 0);
     }
 
     #[test]
@@ -1286,7 +1306,7 @@ mod tests {
             while !progress.stop.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(10));
             }
-            tell.send(Some(Err("stopped".to_string()))).unwrap();
+            tell.send(Some(Err(("stopped".to_string(), None)))).unwrap();
         });
 
         stop_ownership_changes(&mut sandbox, &logger).await;
